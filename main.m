@@ -1,34 +1,37 @@
-function main()
-    % main Root entry point for the 2D Differential-Drive Robot simulation.
-    % Initializes paths relative to this file, loads configuration,
-    % instantiates the spline path, guidance law, controller, control allocator,
-    % robot plant, and simulator orchestrator, and executes the closed-loop run.
+% main Root entry script for the 2D Differential-Drive Robot simulation.
+% Initializes paths relative to this script, loads configuration, instantiates
+% the spline path, guidance law, controller, control allocator, robot plant,
+% and simulator orchestrator, executes the closed-loop run, and leaves all
+% simulation objects and logged history (sim, results, config) in the base
+% workspace for interactive inspection.
 
-    rootPath = fileparts(mfilename('fullpath'));
-    addpath(genpath(rootPath));
+close all; clear; clc;
 
-    try
-        % 1. Load Configuration
-        config = init_robot_params();
+projectRoot = fileparts(mfilename('fullpath'));
+addpath(genpath(projectRoot));
 
-        % 2. Instantiate Components
-        path = SplinePath2D(config.path.waypoints, config.path.ds, config.debug);
-        guidance = GuidanceController(config.guidance);
-        controller = ThrustThetaController(config.control);
-        allocator = ControlAllocator(config.robot);
-        robot = InWheelRobot2D(config.robot);
+try
+    % 1. Load Configuration
+    config = init_robot_params();
 
-        % 3. Initialize Orchestrator
-        simulator = Simulator(config, robot, allocator, controller, path, guidance);
+    % 2. Instantiate Components
+    path = SplinePath2D(config.path.waypoints, config.path.ds, config.debug);
+    guidance = GuidanceController(config.guidance);
+    controller = ThrustThetaController(config.control);
+    allocator = ControlAllocator(config.robot);
+    robot = InWheelRobot2D(config.robot);
 
-        % 4. Run Simulation
-        simulator.run();
+    % 3. Initialize Orchestrator
+    sim = Simulator(config, robot, allocator, controller, path, guidance);
 
-        if config.debug
-            fprintf('[main] 2D differential-drive path-following simulation finished successfully.\n');
-        end
-    catch ME
-        fprintf(2, '[main] Error (%s): %s\n', ME.identifier, ME.message);
-        rethrow(ME);
+    % 4. Run Simulation & Export Telemetry to Base Workspace
+    sim.run();
+    results = sim.getHistory();
+
+    if config.debug
+        fprintf('[main] 2D differential-drive path-following simulation finished successfully.\n');
     end
+catch ME
+    fprintf(2, '[main] Error (%s): %s\n', ME.identifier, ME.message);
+    rethrow(ME);
 end

@@ -194,6 +194,8 @@ From MATLAB (R2023b+ or MATLAB Online) inside `pid_test_project/`:
 main
 ```
 
+Because `main.m` runs as a script starting with `close all; clear; clc;`, all objects and logged telemetry (`config`, `path`, `guidance`, `controller`, `allocator`, `robot`, `sim`, and `results`) remain in the base workspace after execution.
+
 Builds the 7-waypoint S-curve spline (`~28.8 m` arc length), runs closed-loop LOS guidance through the PID controller, mixer, and RK4 robot plant, stops early upon entering `r_goal`, and opens **7 dedicated standalone diagnostic figures** (no subplot grids, gated behind `config.terminal.plot`):
 
 1. **Fig 1 — 2D XY Path Following & Orientation Vectors:** discrete waypoints, smooth spline curve, actual trajectory, goal zone circle, Start/End markers, and fixed-length heading ($\psi$, orange) and course ($\chi$, cyan) `quiver` arrows with `axis equal`.
