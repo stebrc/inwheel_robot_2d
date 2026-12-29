@@ -24,7 +24,7 @@ function config = init_robot_params()
     config.robot.I_z = 0.75;           % Yaw moment of inertia [kg*m^2]
     config.robot.L = 0.50;             % Track width between wheels [m]
     config.robot.c_u = 4.0;            % Longitudinal (surge) damping [N*s/m]
-    config.robot.c_v = 25.0;           % Lateral (sway) viscous friction [N*s/m]
+    config.robot.c_v = 375.0;          % Lateral (sway) viscous friction [N*s/m] (15x grip -> realistic ~2.4 deg max slip)
     config.robot.c_r = 1.5;            % Rotational (yaw) damping [N*m*s/rad]
     config.robot.F_min = -40.0;        % Minimum wheel thrust per motor [N]
     config.robot.F_max = 40.0;         % Maximum wheel thrust per motor [N]
@@ -74,7 +74,9 @@ function config = init_robot_params()
     % Command sequence is used in legacy schedule mode when no path/guidance
     % objects are passed to Simulator (exercises straight accel, +90 deg CCW
     % turn, wrap-around across +-pi to -135 deg, and coast deceleration).
-    config.sim.dt = 0.02;                                        % Time step [s]
+    % Time step satisfies dt <= 0.2 * tau_v (tau_v = m/c_v = 0.04 s) for accurate
+    % lateral slip transient resolution alongside RK4 integration.
+    config.sim.dt = 0.005;                                       % Time step [s]
     config.sim.t_end = 20.0;                                     % Duration [s]
     config.sim.times = [0.0, 5.0, 10.0, 15.0];                   % Switch times [s]
     config.sim.T_ref = [20.0, 20.0, 15.0, 0.0];                  % Thrust cmd [N]

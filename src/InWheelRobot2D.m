@@ -31,7 +31,7 @@ classdef InWheelRobot2D < handle
         I_z (1,1) double {mustBeFinite, mustBePositive} = 0.75  % Yaw inertia [kg*m^2]
         L (1,1) double {mustBeFinite, mustBePositive} = 0.50    % Track width [m]
         c_u (1,1) double {mustBeFinite, mustBeNonnegative} = 4.0  % Surge damping [N*s/m]
-        c_v (1,1) double {mustBeFinite, mustBeNonnegative} = 25.0 % Sway damping [N*s/m]
+        c_v (1,1) double {mustBeFinite, mustBeNonnegative} = 375.0 % Sway damping [N*s/m]
         c_r (1,1) double {mustBeFinite, mustBeNonnegative} = 1.5  % Yaw damping [N*m*s/rad]
         debug (1,1) logical = false                             % Debug logging flag
     end

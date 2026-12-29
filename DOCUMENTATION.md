@@ -149,7 +149,7 @@ Defined in `mdl/init_robot_params.m`:
 | `config.robot.I_z` | `(1,1) double` | `0.75` | kg·m² | Yaw moment of inertia |
 | `config.robot.L` | `(1,1) double` | `0.50` | m | Wheel track width |
 | `config.robot.c_u` | `(1,1) double` | `4.0` | N·s/m | Surge linear damping |
-| `config.robot.c_v` | `(1,1) double` | `25.0` | N·s/m | Sway viscous friction damping |
+| `config.robot.c_v` | `(1,1) double` | `375.0` | N·s/m | Sway viscous friction damping (high lateral tire grip, $\tau_v = m/c_v = 0.04\text{ s}$) |
 | `config.robot.c_r` | `(1,1) double` | `1.5` | N·m·s/rad | Yaw rotational damping |
 | `config.robot.F_min` | `(1,1) double` | `-40.0` | N | Minimum wheel thrust per motor |
 | `config.robot.F_max` | `(1,1) double` | `40.0` | N | Maximum wheel thrust per motor |
@@ -175,7 +175,7 @@ Defined in `mdl/init_robot_params.m`:
 | `config.guidance.k_ey` | `(1,1) double` | `0.25` | 1/m | Optional cross-track thrust scaling gain |
 | `config.guidance.useCrossTrackScaling` | `(1,1) logical` | `false` | — | Enables cross-track error slowdown factor |
 | `config.guidance.debug` | `(1,1) logical` | `false` | — | Per-step guidance logging |
-| `config.sim.dt` | `(1,1) double` | `0.02` | s | RK4 integration time step |
+| `config.sim.dt` | `(1,1) double` | `0.005` | s | RK4 integration time step ($\le 0.2\,\tau_v$ for lateral grip stability) |
 | `config.sim.t_end` | `(1,1) double` | `20.0` | s | Maximum simulation duration |
 | `config.sim.times` | `1xN double` | `[0, 5, 10, 15]` | s | Legacy schedule switch timestamps |
 | `config.sim.T_ref` | `1xN double` | `[20, 20, 15, 0]` | N | Legacy schedule thrust sequence |
@@ -219,10 +219,10 @@ disp(table(results));
 ## Validation & Expected Results
 
 ### Guided S-Curve Path Following (Default Config)
-Analytical pre-flight simulation with identical not-a-knot cubic spline, LOS guidance, PID, mixer, and RK4 equations (`dt = 0.02 s`, `L_d = 1.5 m`, `T_nom = 16.0 N`, `k_kappa = 2.0 m`, `r_goal = 0.50 m`):
-- **Path geometry:** total arc length `~28.80 m`, peak curvature `|kappa| ≈ 0.48 1/m`, unit-speed error `max ||dp/ds| - 1| < 1e-4`.
-- **Goal arrival:** reached at `t ≈ 15.66 s` (`d_goal ≈ 0.47 m ≤ 0.50 m`), well before `t_end = 20.0 s`.
-- **Tracking accuracy:** `max |e_y| ≈ 0.45 m`, `RMS(e_y) ≈ 0.20 m`.
+Analytical pre-flight simulation with identical not-a-knot cubic spline, LOS guidance, PID, mixer, and RK4 equations (`dt = 0.005 s`, `c_v = 375.0 N·s/m`, `tau_v = 0.04 s`, `L_d = 1.5 m`, `T_nom = 16.0 N`, `k_kappa = 2.0 m`, `r_goal = 0.50 m`):
+- **Path geometry:** total arc length `~28.80 m`, peak curvature `|kappa| ≈ 0.48 1/m`, $C^2$ curvature continuity at interior waypoint knots (`max |Delta kappa| < 1e-6 1/m`), unit-speed error `max ||dp/ds| - 1| < 1e-4`.
+- **Goal arrival:** reached at `t ≈ 12.86 s` (`d_goal ≤ 0.50 m`), well before `t_end = 20.0 s`.
+- **Tracking accuracy & lateral grip:** `max |e_y| ≈ 0.20 m`, `RMS(e_y) ≈ 0.10 m`, `max |beta| ≈ 2.44 deg` (reduced from `~32.9 deg` at `c_v = 25.0 N·s/m`), `max |v| ≈ 0.11 m/s`.
 - **Actuator limits:** zero saturation steps (`0`), thrusts strictly inside `[-40, +40] N`.
 
 ### Unit Test Coverage
