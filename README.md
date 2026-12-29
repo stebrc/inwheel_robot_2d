@@ -120,7 +120,7 @@ flowchart LR
 ```text
 pid_test_project/
 ├── main.m                        # Root entry point (dynamic addpath, wiring, guided run)
-├── DOCUMENTATION.md              # Project documentation (this file)
+├── README.md                     # Project documentation (this file)
 ├── mdl/
 │   └── init_robot_params.m       # Structured config: robot, control, path, guidance, sim, flags
 └── src/
