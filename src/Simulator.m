@@ -11,21 +11,27 @@ classdef Simulator < handle
     %        (T_ref, theta_ref) schedule -> ThrustThetaController -> ControlAllocator
     %        -> InWheelRobot2D
     %
-    % A noisy strapdown IMU (IMUSensor2D) and dead-reckoning EKF
-    % (KalmanFilter2D) may be supplied explicitly or instantiated automatically
-    % from config.imu and config.ekf. The estimator is advanced using ONLY the
-    % noisy IMU measurement; no external position, GPS, or wheel-odometry aid
-    % is applied, so the dead-reckoning estimate naturally drifts. When
-    % config.ekf.enabled is true, GuidanceController and ThrustThetaController
-    % consume the estimated state x_hat; when false they consume x_true.
+    % A noisy strapdown IMU (IMUSensor2D) and EKF (KalmanFilter2D) may be
+    % supplied explicitly or instantiated automatically from config.imu and
+    % config.ekf. The EKF predicts every dt using ONLY noisy IMU measurements.
+    % When config.beacons.enabled is true, a fixed beacon array
+    % (RangeBearingSensor2D) is sampled every config.beacons.update_period,
+    % a global position fix is computed by MultilaterationEstimator (NLLS with
+    % analytical covariance propagation), and KalmanFilter2D.updatePosition is
+    % applied with the propagated covariance R_pos. When config.beacons.enabled
+    % is false, the EKF is IMU-only dead reckoning and its estimate drifts.
+    % When config.ekf.enabled is true, GuidanceController and
+    % ThrustThetaController consume the estimated state x_hat; when false they
+    % consume x_true.
     %
     % Logs pose, velocities, EKF estimate x_hat, estimation error e_est,
-    % covariance diagonal diag(P), raw IMU measurements, commands, course angle
-    % (chi), sideslip angle (beta), path tangent angle (theta_p), cross-track
-    % error (e_y), heading error (e_psi), arc-length progress, look-ahead
-    % targets, signed curvature (kappa), wrenches, wheel thrusts, and kinetic
-    % energy. Generates 10 dedicated standalone diagnostic figures gated
-    % behind config.terminal.plot.
+    % covariance diagonal diag(P), raw IMU measurements, multilateration fixes
+    % p_ml, propagated covariance diag(R_pos), and position innovations, plus
+    % commands, course angle (chi), sideslip angle (beta), path tangent angle
+    % (theta_p), cross-track error (e_y), heading error (e_psi), arc-length
+    % progress, look-ahead targets, signed curvature (kappa), wrenches, wheel
+    % thrusts, and kinetic energy. Generates 12 dedicated standalone diagnostic
+    % figures gated behind config.terminal.plot.
     %
     % References:
     %   Fossen, T. I. (2021). Handbook of Marine Craft Hydrodynamics and
@@ -48,19 +54,26 @@ classdef Simulator < handle
         guidance GuidanceController = GuidanceController.empty(0, 0)
         imu IMUSensor2D = IMUSensor2D.empty(0, 0)
         ekf KalmanFilter2D = KalmanFilter2D.empty(0, 0)
+        beacons RangeBearingSensor2D = RangeBearingSensor2D.empty(0, 0)
+        mlEstimator MultilaterationEstimator = MultilaterationEstimator.empty(0, 0)
         useGuidance (1,1) logical = false
         hasIMU (1,1) logical = false
         hasEKF (1,1) logical = false
+        hasBeacons (1,1) logical = false
+        stepsPerBeaconUpdate (1,1) double {mustBeFinite, mustBePositive, mustBeInteger} = 1
         history struct = struct()
     end
 
     methods
-        function obj = Simulator(config, robot, allocator, controller, path, guidance, imu, ekf)
+        function obj = Simulator(config, robot, allocator, controller, path, guidance, imu, ekf, beacons, mlEstimator)
             % Simulator Constructor.
             % Optional arguments path (SplinePath2D) and guidance (GuidanceController)
             % enable closed-loop spline path following when both are supplied.
             % Optional arguments imu (IMUSensor2D) and ekf (KalmanFilter2D)
-            % enable noisy-IMU dead-reckoning closed loop when both are supplied.
+            % enable noisy-IMU EKF closed loop when both are supplied.
+            % Optional arguments beacons (RangeBearingSensor2D) and mlEstimator
+            % (MultilaterationEstimator) enable beacon-aided global position
+            % updates when both are supplied and config.beacons.enabled is true.
             arguments
                 config (1,1) struct
                 robot (1,1) InWheelRobot2D
@@ -70,6 +83,8 @@ classdef Simulator < handle
                 guidance GuidanceController = GuidanceController.empty(0, 0)
                 imu IMUSensor2D = IMUSensor2D.empty(0, 0)
                 ekf KalmanFilter2D = KalmanFilter2D.empty(0, 0)
+                beacons RangeBearingSensor2D = RangeBearingSensor2D.empty(0, 0)
+                mlEstimator MultilaterationEstimator = MultilaterationEstimator.empty(0, 0)
             end
 
             hasPath = ~isempty(path);
@@ -113,6 +128,31 @@ classdef Simulator < handle
                 end
             end
 
+            hasBeaconArg = ~isempty(beacons);
+            hasEstimatorArg = ~isempty(mlEstimator);
+            if hasBeaconArg ~= hasEstimatorArg
+                error('PIDProject:Simulator:InvalidBeaconConfig', ...
+                    'RangeBearingSensor2D and MultilaterationEstimator must be provided together.');
+            end
+            if hasBeaconArg
+                if ~isscalar(beacons) || ~isscalar(mlEstimator)
+                    error('PIDProject:Simulator:InvalidBeaconConfig', ...
+                        'beacons and mlEstimator must each be scalar objects.');
+                end
+                obj.beacons = beacons;
+                obj.mlEstimator = mlEstimator;
+                obj.hasBeacons = true;
+            else
+                cfgHasBeacons = isfield(config, 'beacons') && isstruct(config.beacons);
+                cfgBeaconsEnabled = cfgHasBeacons && ...
+                    isfield(config.beacons, 'enabled') && logical(config.beacons.enabled);
+                if cfgBeaconsEnabled && obj.hasEKF && obj.hasIMU
+                    obj.beacons = RangeBearingSensor2D(config.beacons);
+                    obj.mlEstimator = MultilaterationEstimator(config.beacons);
+                    obj.hasBeacons = true;
+                end
+            end
+
             if ~isfield(config, 'sim') || ~isstruct(config.sim) || ...
                     ~isfield(config.sim, 'dt') || ~isfield(config.sim, 't_end')
                 error('PIDProject:Simulator:MissingConfig', ...
@@ -128,6 +168,21 @@ classdef Simulator < handle
             if ~(isnumeric(tEnd) && isreal(tEnd) && isscalar(tEnd) && isfinite(tEnd) && tEnd >= 0)
                 error('PIDProject:Simulator:InvalidDuration', ...
                     'config.sim.t_end must be a finite non-negative real scalar [s].');
+            end
+
+            if obj.hasBeacons
+                if ~isfield(config, 'beacons') || ~isstruct(config.beacons) || ...
+                        ~isfield(config.beacons, 'update_period')
+                    error('PIDProject:Simulator:InvalidBeaconConfig', ...
+                        'config.beacons.update_period is required when beacon objects are supplied.');
+                end
+                updatePeriod = config.beacons.update_period;
+                if ~(isnumeric(updatePeriod) && isreal(updatePeriod) && ...
+                        isscalar(updatePeriod) && isfinite(updatePeriod) && updatePeriod > 0)
+                    error('PIDProject:Simulator:InvalidBeaconConfig', ...
+                        'config.beacons.update_period must be a finite positive real scalar [s].');
+                end
+                obj.stepsPerBeaconUpdate = max(1, round(double(updatePeriod) / dt));
             end
 
             if ~obj.useGuidance
@@ -160,6 +215,12 @@ classdef Simulator < handle
                 'covarianceDiag', zeros(6, nSteps), ...
                 'imuAccel', zeros(2, nSteps), ...
                 'imuOmegaZ', zeros(nSteps, 1), ...
+                'beaconUpdate', false(nSteps, 1), ...
+                'mlConverged', false(nSteps, 1), ...
+                'mlPosition', nan(2, nSteps), ...
+                'mlCovariance', nan(4, nSteps), ...
+                'mlCovarianceDiag', nan(2, nSteps), ...
+                'mlInnovation', nan(2, nSteps), ...
                 'T_ref', zeros(nSteps, 1), ...
                 'theta_ref', zeros(nSteps, 1), ...
                 'T_cmd', zeros(nSteps, 1), ...
@@ -218,7 +279,11 @@ classdef Simulator < handle
             if obj.hasEKF
                 obj.ekf.reset();
             end
+            if obj.hasBeacons
+                obj.beacons.reset();
+            end
 
+            beaconActive = obj.beaconUpdatesEnabled();
             recordedSteps = 0;
             reachedGoal = false;
             wheelThrustsPrev = zeros(2, 1);
@@ -248,6 +313,35 @@ classdef Simulator < handle
 
                     % 2) Advance EKF with ONLY the noisy IMU measurement
                     obj.ekf.step(imuMeas.accel, imuMeas.omega_z, dt);
+                end
+
+                % 2b) Beacon-aided global position update at the configured rate
+                if beaconActive && mod(stepIdx - 1, obj.stepsPerBeaconUpdate) == 0
+                    beaconMeas = obj.beacons.measure(xTrue);
+                    vis = beaconMeas.visibleMask;
+                    if any(vis)
+                        beaconPosVis = beaconMeas.beaconPositions(vis, :);
+                        rangesVis = beaconMeas.ranges(vis);
+                        bearingsVis = beaconMeas.bearings(vis);
+                        mlOut = obj.mlEstimator.estimate(beaconPosVis, rangesVis, ...
+                            bearingsVis, obj.beacons.range_noise_std, ...
+                            obj.beacons.bearing_noise_std, obj.ekf.x_hat(1:3));
+
+                        innovation = mlOut.p_ml - obj.ekf.x_hat(1:2);
+                        obj.history.mlPosition(:, stepIdx) = mlOut.p_ml;
+                        obj.history.mlCovariance(:, stepIdx) = [ ...
+                            mlOut.R_pos(1, 1); mlOut.R_pos(1, 2); ...
+                            mlOut.R_pos(2, 1); mlOut.R_pos(2, 2)];
+                        obj.history.mlCovarianceDiag(:, stepIdx) = diag(mlOut.R_pos);
+                        obj.history.mlInnovation(:, stepIdx) = innovation;
+                        obj.history.mlConverged(stepIdx) = logical(mlOut.converged);
+
+                        if mlOut.converged && all(isfinite(mlOut.p_ml)) && ...
+                                all(isfinite(mlOut.R_pos(:)))
+                            obj.ekf.updatePosition(mlOut.p_ml, mlOut.R_pos);
+                            obj.history.beaconUpdate(stepIdx) = true;
+                        end
+                    end
                 end
 
                 % 3) Closed-loop feedback state: estimated x_hat when enabled,
@@ -365,6 +459,17 @@ classdef Simulator < handle
                         sum(obj.history.covarianceDiag(:, end)), ...
                         obj.ekf.enabled);
                 end
+                if obj.hasBeacons && any(obj.history.beaconUpdate)
+                    fixIdx = find(~isnan(obj.history.mlPosition(1, :)));
+                    if ~isempty(fixIdx)
+                        pTrueFix = obj.history.state(1:2, fixIdx);
+                        pMlFix = obj.history.mlPosition(:, fixIdx);
+                        errMl = hypot(pMlFix(1, :) - pTrueFix(1, :), ...
+                            pMlFix(2, :) - pTrueFix(2, :));
+                        fprintf('[Simulator] Beacons: updates=%d/%d, mean|p_ml-p_true|=%.3f m\n', ...
+                            nnz(obj.history.beaconUpdate), numel(fixIdx), mean(errMl));
+                    end
+                end
             end
 
             if isfield(obj.config, 'terminal') && isstruct(obj.config.terminal) && ...
@@ -396,8 +501,15 @@ classdef Simulator < handle
             end
         end
 
+        function tf = beaconUpdatesEnabled(obj)
+            % beaconUpdatesEnabled True when beacon sensor objects and config toggle are active.
+            tf = obj.hasBeacons && obj.hasIMU && obj.hasEKF && ...
+                isfield(obj.config, 'beacons') && isstruct(obj.config.beacons) && ...
+                isfield(obj.config.beacons, 'enabled') && logical(obj.config.beacons.enabled);
+        end
+
         function plotDiagnosticFigures(obj)
-            % plotDiagnosticFigures Generates 10 dedicated standalone figures.
+            % plotDiagnosticFigures Generates 12 dedicated standalone figures.
             obj.plotFigure1TrajectoryAndVectors();
             obj.plotFigure2AngleTracking();
             if obj.useGuidance
@@ -411,6 +523,11 @@ classdef Simulator < handle
                 obj.plotFigure8TrajectoryDegradation();
                 obj.plotFigure9EstimationErrors();
                 obj.plotFigure10HeadingAndIMU();
+            end
+            if obj.beaconUpdatesEnabled() && ...
+                    any(~isnan(obj.history.mlPosition(1, :)))
+                obj.plotFigure11BeaconGeometryAndFixes();
+                obj.plotFigure12MultilaterationErrorVsEKF();
             end
         end
 
@@ -724,6 +841,120 @@ classdef Simulator < handle
             grid on;
             xlabel('Time [s]');
             title('Heading Estimation & Raw IMU Measurements');
+            legend('Location', 'best');
+        end
+
+        function plotFigure11BeaconGeometryAndFixes(obj)
+            % Figure 11: Beacon geometry, true/estimated paths, ML fixes & 2-sigma ellipses.
+            Simulator.createFigure('Fig 11: Beacon Geometry & Multilateration Fixes', 11);
+            hold on;
+
+            if obj.useGuidance
+                samples = obj.path.getSampledPath();
+                wps = obj.path.waypoints;
+                plot(samples.points(1, :), samples.points(2, :), 'k--', ...
+                    'LineWidth', 1.4, 'DisplayName', 'Spline Path');
+                plot(wps(:, 1), wps(:, 2), 'ko', 'MarkerSize', 6, ...
+                    'MarkerFaceColor', [0.95, 0.80, 0.20], 'DisplayName', 'Waypoints');
+            end
+
+            xTrue = obj.history.state(1, :);
+            yTrue = obj.history.state(2, :);
+            xHat = obj.history.x_hat(1, :);
+            yHat = obj.history.x_hat(2, :);
+            plot(xTrue, yTrue, 'b-', 'LineWidth', 1.9, ...
+                'DisplayName', 'True trajectory x_{true}(t)');
+            plot(xHat, yHat, 'r--', 'LineWidth', 1.6, ...
+                'DisplayName', 'EKF estimate x_{hat}(t)');
+
+            bp = obj.beacons.positions;
+            plot(bp(:, 1), bp(:, 2), '^', 'Color', [0.0, 0.45, 0.0], ...
+                'MarkerSize', 9, 'MarkerFaceColor', [0.20, 0.80, 0.20], ...
+                'LineStyle', 'none', 'DisplayName', 'Fixed Beacons');
+            for i = 1:size(bp, 1)
+                text(bp(i, 1) + 0.35, bp(i, 2) + 0.35, sprintf('B%d', i), ...
+                    'FontWeight', 'bold', 'Color', [0.0, 0.35, 0.0], ...
+                    'HandleVisibility', 'off');
+            end
+
+            validIdx = find(~isnan(obj.history.mlPosition(1, :)));
+            if ~isempty(validIdx)
+                mlPos = obj.history.mlPosition(:, validIdx);
+                plot(mlPos(1, :), mlPos(2, :), 'mo', 'MarkerSize', 4, ...
+                    'LineStyle', 'none', 'DisplayName', 'Multilateration fixes p_{ml}');
+
+                nFixes = numel(validIdx);
+                nEll = min(15, nFixes);
+                ellPick = unique(round(linspace(1, nFixes, nEll)), 'stable');
+                theta = linspace(0.0, 2.0 * pi, 64);
+                firstEll = true;
+                for j = 1:numel(ellPick)
+                    colIdx = validIdx(ellPick(j));
+                    c = obj.history.mlCovariance(:, colIdx);
+                    Rm = [c(1), c(2); c(3), c(4)];
+                    if any(~isfinite(Rm(:)))
+                        continue;
+                    end
+                    Rm = 0.5 * (Rm + Rm');
+                    [V, D] = eig(Rm);
+                    radii = 2.0 * sqrt(max(diag(D), 0.0));
+                    if any(radii <= 0)
+                        continue;
+                    end
+                    center = mlPos(:, ellPick(j));
+                    pts = center + V * diag(radii) * [cos(theta); sin(theta)];
+                    if firstEll
+                        plot(pts(1, :), pts(2, :), '-', 'Color', [0.75, 0.0, 0.75], ...
+                            'LineWidth', 1.0, 'DisplayName', '2\sigma ML covariance');
+                        firstEll = false;
+                    else
+                        plot(pts(1, :), pts(2, :), '-', 'Color', [0.75, 0.0, 0.75], ...
+                            'LineWidth', 1.0, 'HandleVisibility', 'off');
+                    end
+                end
+            end
+
+            grid on;
+            axis equal;
+            xlabel('X [m]');
+            ylabel('Y [m]');
+            title('Beacon Geometry, Multilateration Fixes & 2\sigma Covariance Ellipses');
+            legend('Location', 'best');
+        end
+
+        function plotFigure12MultilaterationErrorVsEKF(obj)
+            % Figure 12: Actual ML fix error, propagated bound, and EKF position error.
+            Simulator.createFigure('Fig 12: Multilateration Error vs. EKF Position Uncertainty', 12);
+            hold on;
+
+            t = obj.history.t;
+            e = obj.history.estimationError;
+            ekfPosErr = hypot(e(1, :).', e(2, :).');
+            plot(t, ekfPosErr, 'b-', 'LineWidth', 1.7, ...
+                'DisplayName', 'EKF position error ||p_{hat} - p_{true}||');
+
+            validIdx = find(~isnan(obj.history.mlPosition(1, :)));
+            if ~isempty(validIdx)
+                tFix = t(validIdx);
+                pMl = obj.history.mlPosition(:, validIdx);
+                pTrue = obj.history.state(1:2, validIdx);
+                errMl = hypot(pMl(1, :).' - pTrue(1, :).', pMl(2, :).' - pTrue(2, :).');
+                traceR = sum(obj.history.mlCovarianceDiag(:, validIdx), 1).';
+                traceR = max(traceR, 0.0);
+                sigBound = sqrt(traceR);
+
+                plot(tFix, errMl, 'mo-', 'MarkerSize', 4, 'LineWidth', 1.0, ...
+                    'DisplayName', 'Actual ML error ||p_{ml} - p_{true}||');
+                plot(tFix, sigBound, 'm--', 'LineWidth', 1.4, ...
+                    'DisplayName', 'Propagated 1\sigma bound sqrt(trace(R_{pos}))');
+                plot(tFix, 2.0 * sigBound, 'm:', 'LineWidth', 1.4, ...
+                    'DisplayName', 'Propagated 2\sigma bound');
+            end
+
+            grid on;
+            xlabel('Time [s]');
+            ylabel('Position Error / Bound [m]');
+            title('Multilateration Error vs. Propagated Covariance Bound & EKF Position Error');
             legend('Location', 'best');
         end
     end

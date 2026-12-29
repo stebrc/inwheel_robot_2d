@@ -32,7 +32,11 @@ classdef KalmanFilter2D < handle
     % Covariance prediction: P = F*P*F' + Q (6x6 Q), or
     % P = F*P*F' + G*Q_imu*G' when Q is supplied as a 3x3 IMU input
     % covariance. An optional Joseph-form gyro update on r (H = [0 0 0 0 0 1])
-    % is supported via config.R_gyro.
+    % is supported via config.R_gyro. When beacon-aided localization is
+    % enabled, updatePosition(z_pos, R_pos) applies a global 2D position
+    % update with measurement model H = [I_2, zeros(2,4)], where R_pos is
+    % the geometry-dependent covariance supplied by MultilaterationEstimator
+    % (not a hardcoded constant).
     %
     % References:
     %   Groves, P. D. (2013). Principles of GNSS, Inertial, and Multisensor
@@ -261,6 +265,63 @@ classdef KalmanFilter2D < handle
             if obj.debug
                 fprintf('[KalmanFilter2D] updateGyro: y=%.4f rad/s, r_hat=%.4f rad/s\n', ...
                     innovation, obj.x_hat(6));
+            end
+        end
+
+        function updatePosition(obj, zPos, RPos)
+            % updatePosition Global 2D position update with Joseph covariance form.
+            % Measurement model: z_pos = H*x + v, H = [I_2, zeros(2,4)],
+            % R_pos = measurement covariance from multilateration (2x2 PSD).
+            arguments
+                obj
+                zPos double {mustBeReal, mustBeFinite}
+                RPos double {mustBeReal, mustBeFinite}
+            end
+
+            if ~isequal(size(zPos), [2, 1])
+                error('PIDProject:EKF:InvalidDimension', ...
+                    'zPos must be a 2x1 column vector [x; y] [m].');
+            end
+            if ~isequal(size(RPos), [2, 2])
+                error('PIDProject:EKF:InvalidDimension', ...
+                    'RPos must be a 2x2 symmetric positive semi-definite covariance [m^2].');
+            end
+            KalmanFilter2D.validateCovariance(RPos, 'RPos', false);
+
+            H = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0; ...
+                 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+            R = double(RPos);
+            innovation = zPos - H * obj.x_hat;
+            S = H * obj.P * H' + R;
+            S = 0.5 * (S + S');
+
+            if rcond(S) > 1e-14
+                K = (obj.P * H') / S;
+            else
+                K = (obj.P * H') * pinv(S);
+            end
+
+            xNew = obj.x_hat + K * innovation;
+            xNew(3) = KalmanFilter2D.wrapAngleToPi(xNew(3));
+
+            % Joseph-form covariance update preserves symmetry and PSD
+            IKH = obj.I6 - K * H;
+            PNew = IKH * obj.P * IKH' + K * R * K';
+            PNew = 0.5 * (PNew + PNew');
+
+            if any(~isfinite(xNew)) || any(~isfinite(PNew(:)))
+                error('PIDProject:EKF:NumericalDivergence', ...
+                    'Kalman filter position update produced non-finite values.');
+            end
+
+            obj.x_hat = xNew;
+            obj.P = PNew;
+
+            if obj.debug
+                fprintf(['[KalmanFilter2D] updatePosition: y=[%.4f; %.4f] m, ', ...
+                    'x_hat=[%.3f; %.3f] m, trace(P)=%.4f\n'], ...
+                    innovation(1), innovation(2), obj.x_hat(1), obj.x_hat(2), ...
+                    trace(obj.P));
             end
         end
 

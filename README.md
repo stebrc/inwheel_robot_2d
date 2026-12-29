@@ -3,7 +3,7 @@
 ## Overview
 This project models, guides, allocates, controls, and simulates a **2D planar differential-drive robot with in-wheel motors**. Discrete 2D waypoints are interpolated into a smooth $C^2$ arc-length-parameterized cubic spline (`SplinePath2D`). A look-ahead / Line-of-Sight (LOS) guidance controller (`GuidanceController`) computes thrust magnitude $T_{\text{cmd}}$ [N] and desired heading $\theta_{\text{cmd}}$ [rad] commands, which feed a wrapped-angle PID controller with anti-windup (`ThrustThetaController`), a differential-drive control allocator (`ControlAllocator`), and 4th-order Runge-Kutta (RK4) rigid-body dynamics (`InWheelRobot2D`).
 
-The closed loop also includes a noisy strapdown 2D IMU sensor model (`IMUSensor2D`) and a 6-state dead-reckoning Extended Kalman Filter (`KalmanFilter2D`). The EKF is driven exclusively by noisy body-frame IMU measurements and has **no external position, GPS, or wheel-odometry update**, so its estimate naturally drifts. `GuidanceController` and `ThrustThetaController` consume the estimated state $\hat{\mathbf{x}}$ when `config.ekf.enabled = true` (or the true state $\mathbf{x}_{\mathrm{true}}$ when disabled for nominal comparison), closing the loop on the estimate and revealing estimation-induced path degradation.
+The closed loop also includes a noisy strapdown 2D IMU sensor model (`IMUSensor2D`), a configurable fixed beacon array (`RangeBearingSensor2D`), a weighted nonlinear least-squares multilateration estimator (`MultilaterationEstimator`), and a 6-state Extended Kalman Filter (`KalmanFilter2D`). IMU prediction runs at every time step, producing IMU-only dead reckoning that naturally drifts. When `config.beacons.enabled = true`, the EKF is periodically corrected by a global 2D position fix $\mathbf{p}_{ml}$ computed from noisy beacon ranges and body-frame bearings, with an analytically propagated position covariance $\mathbf{R}_{pos}$ (not a hardcoded constant) applied through the Joseph-form update `KalmanFilter2D.updatePosition`. Setting `config.beacons.enabled = false` isolates the drifting IMU-only dead-reckoning baseline so both modes can be compared directly. `GuidanceController` and `ThrustThetaController` consume the estimated state $\hat{\mathbf{x}}$ when `config.ekf.enabled = true` (or the true state $\mathbf{x}_{\mathrm{true}}$ when disabled for nominal comparison), closing the loop on the estimate.
 
 The codebase follows MATLAB R2023b+ OOP engineering standards: strict `arguments` validation, explicit valid defaults on all constrained `classdef` properties, custom error identifiers, SI physical units, decoupled configuration, optional diagnostic plots, and `matlab.unittest.TestCase` verification—using **only base MATLAB** (no Curve Fitting, Mapping, or Optimization Toolboxes required).
 
@@ -187,7 +187,54 @@ $$
 
 which preserves symmetry and positive semi-definiteness numerically.
 
-**Divergence without external aiding:** because no position, GPS, or wheel-odometry measurement updates the EKF, accelerometer and gyro biases enter through double integration. Constant accelerometer bias produces position error growing quadratically in time, gyro bias produces heading error growing linearly and lateral position error growing quadratically, and white noise produces a random-walk drift whose variance grows with time. The covariance trace $\mathrm{tr}(\mathbf{P})$ grows monotonically under prediction, yet bias-induced errors are not observable from IMU data alone. Feeding $\hat{\mathbf{x}}$ back to the guidance and control laws makes the robot steer according to its drifting belief: it follows the estimated trajectory while the true plant diverges from the spline. Setting `config.ekf.enabled = false` restores nominal ground-truth feedback for comparison.
+**Divergence without external aiding:** when `config.beacons.enabled = false`, no position, GPS, or wheel-odometry measurement updates the EKF, so accelerometer and gyro biases enter through double integration. Constant accelerometer bias produces position error growing quadratically in time, gyro bias produces heading error growing linearly and lateral position error growing quadratically, and white noise produces a random-walk drift whose variance grows with time. The covariance trace $\mathrm{tr}(\mathbf{P})$ grows monotonically under prediction, yet bias-induced errors are not observable from IMU data alone. Feeding $\hat{\mathbf{x}}$ back to the guidance and control laws makes the robot steer according to its drifting belief: it follows the estimated trajectory while the true plant diverges from the spline. Setting `config.ekf.enabled = false` restores nominal ground-truth feedback for comparison.
+
+### Beacon Range-Bearing Sensor Model (`RangeBearingSensor2D`)
+The beacon sensor models $M \ge 1$ fixed beacons at global coordinates $\mathbf{b}_i = [x_{b,i},\, y_{b,i}]^\top$ [m] (default $M = 4$). From the true robot pose $[x,\, y,\, \psi]^\top$, each visible beacon produces a noisy range $r_i$ [m] and body-frame bearing $\alpha_i$ [rad] (Groves, 2013; Farrell, 2008):
+
+$$
+r_i = \sqrt{(x_{b,i} - x)^2 + (y_{b,i} - y)^2} + n_{r,i}
+$$
+
+$$
+\alpha_i = \mathrm{atan2}(y_{b,i} - y,\, x_{b,i} - x) - \psi + n_{\alpha,i}
+$$
+
+where the measured bearing is wrapped to $[-\pi, \pi]$ via $\mathrm{atan2}(\sin(\cdot), \cos(\cdot))$, $n_{r,i} \sim \mathcal{N}(0, \sigma_r^2)$ with $\sigma_r$ = `config.beacons.range_noise_std` [m], and $n_{\alpha,i} \sim \mathcal{N}(0, \sigma_\alpha^2)$ with $\sigma_\alpha$ = `config.beacons.bearing_noise_std` [rad]. Noise is drawn from a private, explicitly seeded Mersenne Twister stream (`config.beacons.seed`). Beacons with measured range greater than `config.beacons.max_range` are marked invisible (`visibleMask = false`) and returned as `NaN`; sampling occurs every `config.beacons.update_period` [s] (default `0.2 s`, i.e. `5 Hz` at `dt = 0.005 s`).
+
+### Weighted NLLS Multilateration & Covariance Propagation (`MultilaterationEstimator`)
+Given the visible beacons and measurements, the estimator solves a weighted nonlinear least-squares (NLLS) problem (Marquardt, 1963; Beck et al., 2008). For full range-bearing mode with $M \ge 2$ beacons, the pose $\mathbf{p} = [x,\, y,\, \psi]^\top$ is estimated jointly (3-DOF) so bearing noise is coupled with heading uncertainty. For range-only mode ($M \ge 3$, empty bearings) or a single range-bearing beacon ($M = 1$), only $\mathbf{p} = [x,\, y]^\top$ is estimated (2-DOF) with $\psi$ fixed at `initGuess(3)`. Let the stacked measurement model be $\mathbf{z} = \mathbf{h}(\mathbf{p}) + \mathbf{w}$ with residual $\mathbf{e} = \mathbf{z} - \mathbf{h}(\mathbf{p})$ (bearings wrapped to $[-\pi, \pi]$) and diagonal sensor covariance $\mathbf{R}_z = \mathrm{blkdiag}(\mathbf{R}_i)$ where $\mathbf{R}_i = \mathrm{diag}(\sigma_r^2, \sigma_\alpha^2)$ for range-bearing mode or $\mathbf{R}_i = \sigma_r^2$ for range-only mode. Each damped Gauss-Newton / Levenberg-Marquardt iteration solves
+
+$$
+\left(\mathbf{J}_h^\top \mathbf{W} \mathbf{J}_h + \lambda\,\mathrm{diag}(\mathbf{J}_h^\top \mathbf{W} \mathbf{J}_h)\right)\Delta\mathbf{p} = \mathbf{J}_h^\top \mathbf{W}\mathbf{e}, \qquad \mathbf{W} = \mathbf{R}_z^{-1}
+$$
+
+with adaptive damping $\lambda$, $\mathbf{J}_h = \partial \mathbf{h}/\partial \mathbf{p}$ evaluated at the current iterate, and heading wrapped after each step. For beacon $i$ with $\Delta x_i = x_{b,i} - x$ and $\Delta y_i = y_{b,i} - y$, the range and bearing Jacobian rows are
+
+$$
+\frac{\partial r_i}{\partial (x, y)} = \begin{bmatrix} -\Delta x_i / \rho_i & -\Delta y_i / \rho_i \end{bmatrix}, \qquad \frac{\partial \alpha_i}{\partial (x, y, \psi)} = \begin{bmatrix} \Delta y_i / \rho_i^2 & -\Delta x_i / \rho_i^2 & -1 \end{bmatrix}, \qquad \rho_i = \sqrt{\Delta x_i^2 + \Delta y_i^2}
+$$
+
+At the converged estimate $\hat{\mathbf{p}}$, first-order error propagation gives the full parameter covariance (with `pinv` fallback if the normal matrix is ill-conditioned):
+
+$$
+\mathbf{\Sigma}_{est} = \left(\mathbf{J}_h^\top \mathbf{R}_z^{-1} \mathbf{J}_h\right)^{-1}
+$$
+
+The 2×2 global position covariance is extracted as $\mathbf{R}_{pos} = \mathbf{\Sigma}_{est}(1{:}2, 1{:}2)$, alongside the optional 1×1 heading variance $\mathbf{\Sigma}_{est}(3,3)$ when heading is estimated. Dilution-of-precision diagnostics are exposed as `pdop` $= \sqrt{\mathrm{tr}(\mathbf{R}_{pos})}$ [m] and `gdop` $= \sqrt{\mathrm{tr}(\mathbf{\Sigma}_{est})}$ (mixed units when heading is estimated). Collinear or clustered beacons make $\mathbf{J}_h^\top \mathbf{R}_z^{-1}\mathbf{J}_h$ poorly conditioned and enlarge $\mathbf{R}_{pos}$.
+
+### EKF Global Position Update (`KalmanFilter2D.updatePosition`)
+When a multilateration fix is available, the EKF applies the global position measurement $\mathbf{z}_{pos} = \mathbf{p}_{ml} = [x,\, y]^\top + \mathbf{v}_{pos}$ with the **propagated** covariance $\mathbf{R}_{pos}$ from the estimator:
+
+$$
+\mathbf{H} = \begin{bmatrix} 1 & 0 & 0 & 0 & 0 & 0 \\ 0 & 1 & 0 & 0 & 0 & 0 \end{bmatrix}, \qquad \mathbf{y} = \mathbf{z}_{pos} - \mathbf{H}\hat{\mathbf{x}}, \qquad \mathbf{S} = \mathbf{H}\mathbf{P}\mathbf{H}^\top + \mathbf{R}_{pos}
+$$
+
+$$
+\mathbf{K} = \mathbf{P}\mathbf{H}^\top \mathbf{S}^{-1}, \qquad \hat{\mathbf{x}}^{+} = \hat{\mathbf{x}}^{-} + \mathbf{K}\mathbf{y}, \qquad \mathbf{P}^{+} = (\mathbf{I}_6 - \mathbf{K}\mathbf{H})\mathbf{P}^{-}(\mathbf{I}_6 - \mathbf{K}\mathbf{H})^\top + \mathbf{K}\mathbf{R}_{pos}\mathbf{K}^\top
+$$
+
+The heading component of $\hat{\mathbf{x}}$ is wrapped to $[-\pi, \pi]$ and $\mathbf{P}$ is explicitly symmetrized via $\mathbf{P} \leftarrow \tfrac{1}{2}(\mathbf{P} + \mathbf{P}^\top)$. The Joseph form preserves symmetry and positive semi-definiteness numerically. With beacon aiding enabled, the IMU-only prediction still runs every step while periodic global position updates bound the position error instead of allowing dead-reckoning drift.
 
 ### Kinetic Energy & Physical Invariants
 
@@ -210,6 +257,8 @@ $$
 - Groves, P. D. (2013). *Principles of GNSS, Inertial, and Multisensor Integrated Navigation Systems* (2nd ed.). Artech House.
 - Maybeck, P. S. (1979). *Stochastic Models, Estimation, and Control, Vol. 1*. Academic Press.
 - Farrell, J. A. (2008). *Aided Navigation: GPS with High Rate Sensors*. McGraw-Hill.
+- Marquardt, D. W. (1963). An Algorithm for Least-Squares Estimation of Nonlinear Parameters. *Journal of the Society for Industrial and Applied Mathematics*, 11(2), 431–441.
+- Beck, A., Stoica, P., & Li, J. (2008). Exact and Approximate Solutions of Source Localization Problems. *IEEE Transactions on Signal Processing*, 56(5), 1770–1778.
 
 ---
 
@@ -223,13 +272,18 @@ flowchart LR
     CTRL -->|"[Fx_cmd; tau_z_cmd]"| ALLOC["ControlAllocator<br/>Mixer + Saturation"]
     ALLOC -->|"[F_L; F_R]"| ROBOT["InWheelRobot2D<br/>RK4 Planar Dynamics"]
     ROBOT -->|"x_true"| IMU["IMUSensor2D<br/>Noisy Strapdown IMU"]
-    IMU -->|"a_meas, omega_z_meas"| EKF["KalmanFilter2D<br/>6-State Dead-Reckoning EKF"]
+    ROBOT -->|"x_true"| BEAC["RangeBearingSensor2D<br/>Fixed Beacon Array"]
+    IMU -->|"a_meas, omega_z_meas"| EKF["KalmanFilter2D<br/>6-State EKF"]
+    BEAC -->|"ranges, bearings,<br/>visibleMask"| ML["MultilaterationEstimator<br/>NLLS + Covariance"]
+    ML -->|"p_ml, R_pos"| EKF
     EKF -->|"x_hat (enabled) / x_true (disabled)"| GUID
     EKF -->|"x_hat (enabled) / x_true (disabled)"| CTRL
-    GUID -.->|"e_y, s, p_la"| LOG["Simulator History<br/>& 10 Dedicated Figures"]
+    GUID -.->|"e_y, s, p_la"| LOG["Simulator History<br/>& 12 Dedicated Figures"]
     ALLOC -.->|"invert([F_L; F_R])"| LOG
     ROBOT -.->|"x_true & KE"| LOG
     IMU -.->|"raw IMU"| LOG
+    BEAC -.->|"beacon measurements"| LOG
+    ML -.->|"p_ml, R_pos, innovation"| LOG
     EKF -.->|"x_hat, P"| LOG
 ```
 
@@ -238,7 +292,7 @@ pid_test_project/
 ├── main.m                        # Root entry point (dynamic addpath, wiring, guided run)
 ├── README.md                     # Project documentation (this file)
 ├── mdl/
-│   └── init_robot_params.m       # Config: robot, control, path, guidance, sim, imu, ekf, flags
+│   └── init_robot_params.m       # Config: robot, control, path, guidance, sim, imu, ekf, beacons, flags
 └── src/
     ├── SplinePath2D.m            # Two-pass C² arc-length cubic spline, projection & look-ahead
     ├── GuidanceController.m      # LOS / look-ahead guidance, curvature slowdown & goal taper
@@ -246,14 +300,18 @@ pid_test_project/
     ├── ControlAllocator.m        # Differential-drive mixer matrix, saturation & inverse
     ├── InWheelRobot2D.m          # 6-state planar rigid-body dynamics (RK4) & kinetic energy
     ├── IMUSensor2D.m             # Noisy body-frame accelerometer & gyro sensor model
-    ├── KalmanFilter2D.m          # 6-state IMU-only dead-reckoning EKF with Joseph update
-    ├── Simulator.m               # Orchestrator, closed-loop EKF feedback, logging & 10 figs
+    ├── RangeBearingSensor2D.m    # Noisy range/bearing fixed beacon array model
+    ├── MultilaterationEstimator.m# Weighted NLLS fix + analytical covariance propagation
+    ├── KalmanFilter2D.m          # 6-state EKF with IMU prediction & Joseph position/gyro updates
+    ├── Simulator.m               # Orchestrator, closed loop, beacon updates, logging & 12 figs
     ├── SplinePath2DTest.m        # Unit tests for interpolation, invariants, curvature & errors
     ├── GuidanceTest.m            # Unit tests for LOS, curvature scaling, goal stop & closed loop
     ├── AllocatorTest.m           # Unit tests for mixer round-trip & saturation clamping
     ├── ControllerTest.m          # Unit tests for angle wrapping, PID & anti-windup
     ├── Robot2DTest.m             # Unit tests for physical invariants & legacy simulation
     ├── IMUTest.m                 # Unit tests for exact accelerations, bias, seeding & errors
+    ├── RangeBearingSensor2DTest.m# Unit tests for beacon ranges, bearings, masking & errors
+    ├── MultilaterationEstimatorTest.m # Unit tests for NLLS fixes, covariance & closed loop
     └── KalmanFilter2DTest.m      # Unit tests for EKF drift, PSD covariance & closed loop
 ```
 
@@ -312,8 +370,16 @@ Defined in `mdl/init_robot_params.m`:
 | `config.ekf.R_gyro` | `(1,1) double` | `1e-4` | (rad/s)² | Scalar gyro yaw-rate measurement variance; `NaN`/`Inf` disables update |
 | `config.ekf.enabled` | `(1,1) logical` | `true` | — | `true`: feedback `x_hat`; `false`: nominal `x_true` |
 | `config.ekf.debug` | `(1,1) logical` | `false` | — | Per-step EKF logging |
+| `config.beacons.enabled` | `(1,1) logical` | `true` | — | `true`: beacon-aided global updates; `false`: IMU-only dead reckoning |
+| `config.beacons.positions` | `Mx2 double` | `[-2,-3; 10,12; 22,-4; 28,10]` | m | Fixed beacon coordinates $[x_b, y_b]$ ($M \ge 2$ recommended) |
+| `config.beacons.range_noise_std` | `(1,1) double` | `0.15` | m | Beacon range white-noise standard deviation $\sigma_r$ |
+| `config.beacons.bearing_noise_std` | `(1,1) double` | `deg2rad(2.0)` | rad | Beacon body-bearing white-noise standard deviation $\sigma_\alpha$ |
+| `config.beacons.update_period` | `(1,1) double` | `0.2` | s | Global multilateration/EKF update period (`5 Hz`) |
+| `config.beacons.max_range` | `(1,1) double` | `Inf` | m | Beacon visibility range limit (`Inf` = all visible) |
+| `config.beacons.seed` | integer scalar | `101` | — | Deterministic RNG seed for beacon noise stream |
+| `config.beacons.debug` | `(1,1) logical` | `false` | — | Per-measurement beacon logging |
 | `config.debug` | `(1,1) logical` | `true` | — | High-level progress logging |
-| `config.terminal.plot` | `(1,1) logical` | `true` | — | Enables 10 dedicated post-simulation diagnostic figures |
+| `config.terminal.plot` | `(1,1) logical` | `true` | — | Enables 12 dedicated post-simulation diagnostic figures |
 
 ---
 
@@ -326,9 +392,9 @@ From MATLAB (R2023b+ or MATLAB Online) inside `pid_test_project/`:
 main
 ```
 
-Because `main.m` runs as a script starting with `close all; clear; clc;`, all objects and logged telemetry (`config`, `path`, `guidance`, `controller`, `allocator`, `robot`, `imu`, `ekf`, `sim`, and `results`) remain in the base workspace after execution.
+Because `main.m` runs as a script starting with `close all; clear; clc;`, all objects and logged telemetry (`config`, `path`, `guidance`, `controller`, `allocator`, `robot`, `imu`, `ekf`, `beacons`, `mlEstimator`, `sim`, and `results`) remain in the base workspace after execution.
 
-Builds the 7-waypoint S-curve spline (`~28.8 m` arc length), runs closed-loop LOS guidance through the PID controller, mixer, and RK4 robot plant with noisy-IMU dead-reckoning EKF state feedback, stops early upon entering `r_goal` (or runs to `t_end`), and opens **10 dedicated standalone diagnostic figures** (no subplot grids, gated behind `config.terminal.plot`):
+Builds the 7-waypoint S-curve spline (`~28.8 m` arc length), runs closed-loop LOS guidance through the PID controller, mixer, and RK4 robot plant with noisy-IMU EKF prediction and periodic beacon-aided global position updates, stops early upon entering `r_goal` (or runs to `t_end`), and opens **12 dedicated standalone diagnostic figures** (no subplot grids, gated behind `config.terminal.plot`):
 
 1. **Fig 1 — 2D XY Path Following & Orientation Vectors:** discrete waypoints, smooth spline curve, actual trajectory, goal zone circle, Start/End markers, and fixed-length heading ($\psi$, orange) and course ($\chi$, cyan) `quiver` arrows with `axis equal`.
 2. **Fig 2 — Angle Tracking:** consistently aligned/unwrapped path tangent $\theta_p(t)$, LOS command $\theta_{\text{cmd}}(t)$, robot heading $\psi(t)$, and course angle $\chi(t)$ [deg] vs. time.
@@ -340,15 +406,18 @@ Builds the 7-waypoint S-curve spline (`~28.8 m` arc length), runs closed-loop LO
 8. **Fig 8 — True vs. Estimated Trajectory & Path Degradation:** spline path, waypoints, goal zone, true robot trajectory $\mathbf{x}_{\mathrm{true}}(t)$, and EKF-believed trajectory $\hat{\mathbf{x}}(t)$ on equal axes; shows the true robot diverging from the spline while the estimator believes it is still tracking it.
 9. **Fig 9 — Estimation Errors & 3-Sigma Covariance Bounds:** position errors $x - \hat{x}$ and $y - \hat{y}$ [m], Euclidean position drift $\|\mathbf{p} - \hat{\mathbf{p}}\|$ [m], and $\pm 3\sqrt{\mathrm{diag}(\mathbf{P})}$ covariance envelopes.
 10. **Fig 10 — Heading Estimation & IMU Measurements:** true vs. estimated heading $\psi$ and $\hat{\psi}$ [deg] with raw gyro yaw-rate [rad/s] and accelerometer [m/s²] signals.
+11. **Fig 11 — Beacon Geometry & Multilateration Fixes:** spline path, fixed beacon markers labeled `B1`..`BM`, true trajectory $\mathbf{x}_{\mathrm{true}}$, EKF estimate $\hat{\mathbf{x}}$, raw multilateration fixes $\mathbf{p}_{ml}$ as scatter markers, and sampled 2-$\sigma$ covariance ellipses derived from the propagated $\mathbf{R}_{pos}$ on equal axes (`axis equal`).
+12. **Fig 12 — Propagated Multilateration Error vs. EKF Position Uncertainty:** time series of actual multilateration error $\|\mathbf{p}_{ml} - \mathbf{p}_{\mathrm{true}}\|$ [m], propagated 1-$\sigma$ and 2-$\sigma$ bounds $\sqrt{\mathrm{tr}(\mathbf{R}_{pos})}$ [m] and $2\sqrt{\mathrm{tr}(\mathbf{R}_{pos})}$ [m], and EKF position error $\|\hat{\mathbf{p}} - \mathbf{p}_{\mathrm{true}}\|$ [m] vs. time [s], showing bounded global localization relative to IMU-only drift.
 
-In legacy command-schedule mode (no `SplinePath2D`/`GuidanceController`), Figures 1, 2, 5, 6, 7, and (when an EKF is configured) 8–10 are generated automatically.
+In legacy command-schedule mode (no `SplinePath2D`/`GuidanceController`), Figures 1, 2, 5, 6, 7, and (when an EKF is configured) 8–10 are generated automatically; Figures 11–12 are added when beacon updates are active.
 
 ### 2. Run the Full Unit Test Suite
 
 ```matlab
 addpath(genpath(pwd));
 results = runtests({'SplinePath2DTest', 'GuidanceTest', 'AllocatorTest', ...
-    'ControllerTest', 'Robot2DTest', 'IMUTest', 'KalmanFilter2DTest'});
+    'ControllerTest', 'Robot2DTest', 'IMUTest', 'RangeBearingSensor2DTest', ...
+    'MultilaterationEstimatorTest', 'KalmanFilter2DTest'});
 disp(table(results));
 ```
 
@@ -363,13 +432,16 @@ Analytical pre-flight simulation with identical not-a-knot cubic spline, LOS gui
 - **Tracking accuracy & lateral grip:** `max |e_y| ≈ 0.20 m`, `RMS(e_y) ≈ 0.10 m`, `max |beta| ≈ 2.44 deg` (reduced from `~32.9 deg` at `c_v = 25.0 N·s/m`), `max |v| ≈ 0.11 m/s`.
 - **Actuator limits:** zero saturation steps (`0`), thrusts strictly inside `[-40, +40] N`.
 
-### Closed-Loop Dead-Reckoning Behavior (`config.ekf.enabled = true`, default)
-With the default noisy IMU and IMU-only EKF, no external position or odometry correction is applied. Accelerometer and gyro biases accumulate through strapdown integration, so the Euclidean position error $\|\mathbf{p} - \hat{\mathbf{p}}\|$ grows over time and `trace(P)` increases monotonically. Because guidance and heading control consume $\hat{\mathbf{x}}$, the robot steers relative to its drifting estimate: Figure 8 shows the true trajectory departing from the spline while the EKF trajectory remains on the believed path, Figure 9 shows estimation error versus $\pm 3\sigma$ covariance envelopes, and Figure 10 shows true/estimated heading with raw IMU signals. The simulation remains finite and bounded; it may terminate at `t_end` rather than early `r_goal` arrival because the estimated or true position no longer reaches the goal zone together.
+### Closed-Loop Dead-Reckoning vs. Beacon-Aided Behavior
+- **IMU-only baseline (`config.beacons.enabled = false`, `config.ekf.enabled = true`):** no external position or odometry correction is applied. Accelerometer and gyro biases accumulate through strapdown integration, so the Euclidean position error $\|\mathbf{p} - \hat{\mathbf{p}}\|$ grows over time and `trace(P)` increases monotonically. Because guidance and heading control consume $\hat{\mathbf{x}}$, the robot steers relative to its drifting estimate: Figure 8 shows the true trajectory departing from the spline while the EKF trajectory remains on the believed path, Figure 9 shows estimation error versus $\pm 3\sigma$ covariance envelopes, and Figure 10 shows true/estimated heading with raw IMU signals. The simulation remains finite and bounded; it may terminate at `t_end` rather than early `r_goal` arrival because the estimated or true position no longer reaches the goal zone together.
+- **Beacon-aided (`config.beacons.enabled = true`, default):** every `config.beacons.update_period` (default `0.2 s`), visible beacon ranges and body bearings are sampled, multilateration computes $\mathbf{p}_{ml}$ and its propagated $\mathbf{R}_{pos}$, and the EKF applies `updatePosition` with that covariance. Global position errors remain bounded instead of drifting, `trace(P)` decreases at each position update and grows between updates, and the expected trend is a strictly smaller final and RMS position estimation error than the IMU-only baseline, as asserted by the closed-loop unit test. Figure 11 visualizes beacon geometry, fixes, and covariance ellipses; Figure 12 compares the actual multilateration error against its propagated uncertainty bound and the resulting EKF position error.
 
 ### Unit Test Coverage
 - **`SplinePath2DTest`:** exact waypoint interpolation (`Nx2` and `2xN`), collinear straight-line invariants (`kappa = 0`, constant heading), CCW/CW circular arc curvature (`±1/R` within `5e-3`), closest-point projection & cross-track error sign, look-ahead clamping, and validation errors (`InsufficientWaypoints`, `DuplicateWaypoints`, `InvalidLookahead`).
 - **`GuidanceTest`:** LOS bearing alignment on/off path, zero cross-track error on-path, exact curvature slowdown formula, thrust taper inside `r_goal` down to `0 N` at goal, optional cross-track scaling, error handling (`MissingConfig`, `InvalidLookahead`, `InvalidValue`, `InvalidGuidanceConfig`), and full end-to-end guided simulation (nominal truth feedback).
 - **`IMUTest`:** zero-noise/zero-bias exact analytical body accelerations including the $u r$ centripetal coupling, bias injection, deterministic seeded noise and stream reset, and validation error identifiers.
-- **`KalmanFilter2DTest`:** zero-noise EKF short-run agreement with ground truth, dead-reckoning position drift and monotonic covariance trace growth under noise/bias, symmetry and positive semi-definiteness of `P`, heading wrapping and gyro update, closed-loop estimated-state feedback completion, and invalid dimension/covariance error handling.
+- **`RangeBearingSensor2DTest`:** zero-noise exact ranges and wrapped body-frame bearings, bearing wrapping across $\pm\pi$, `max_range` visibility masking and `NaN` entries, deterministic seeded noise and `reset`, and validation error identifiers.
+- **`MultilaterationEstimatorTest`:** zero-noise exact position recovery within `1e-6 m` for $M = 2, 3, 4$, range-only mode and insufficient-beacon error, covariance trace scaling quadratically with noise standard deviation (doubling $\sigma_r$ quadruples `trace(R_pos)`), larger covariance for collinear/clustered poor geometry, validation errors, and closed-loop beacon-aided error strictly below IMU-only dead reckoning.
+- **`KalmanFilter2DTest`:** zero-noise EKF short-run agreement with ground truth, dead-reckoning position drift and monotonic covariance trace growth under noise/bias, symmetry and positive semi-definiteness of `P`, heading wrapping and gyro update, `updatePosition` trace shrinkage with Joseph-form symmetry/PSD and validation errors, closed-loop estimated-state feedback completion, and invalid dimension/covariance error handling.
 - **`AllocatorTest`, `ControllerTest`, `Robot2DTest`:** mixer round-trip & saturation, angle wrapping & anti-windup, equal/opposite wheel thrust invariants, kinetic energy conservation/dissipation, and legacy schedule simulation.
 

@@ -94,7 +94,9 @@ function config = init_robot_params()
     config.imu.seed = 42;                                 % Deterministic RNG seed (integer)
     config.imu.debug = false;                             % Per-sample IMU logging flag
 
-    % Dead-Reckoning Extended Kalman Filter (IMU-only prediction, no position aid)
+    % Dead-Reckoning / Beacon-Aided Extended Kalman Filter
+    % IMU prediction runs every dt; when config.beacons.enabled is true, a
+    % global 2D position update is applied from multilateration fixes.
     config.ekf.x0_hat = config.robot.x0;                  % Initial EKF state estimate (6x1)
     config.ekf.P0 = diag([1e-4, 1e-4, 1e-5, 1e-4, 1e-4, 1e-5]); % Initial covariance (6x6 SPD)
     % State process noise (6x6 PSD); a 3x3 IMU input covariance is also accepted
@@ -103,7 +105,23 @@ function config = init_robot_params()
     config.ekf.enabled = true;                            % true: feedback x_hat; false: feedback x_true
     config.ekf.debug = false;                             % Per-step EKF logging flag
 
+    % Fixed Range-Bearing Beacon Array & Multilateration Global Position Aid
+    % true: beacon-aided EKF (bounded global error); false: IMU-only dead reckoning
+    config.beacons.enabled = true;
+    config.beacons.positions = [
+        -2.0,  -3.0;
+        10.0,  12.0;
+        22.0,  -4.0;
+        28.0,  10.0
+    ];                                                % Fixed beacon [x_b, y_b] [m] (Mx2, M >= 2)
+    config.beacons.range_noise_std = 0.15;            % Range white-noise std [m]
+    config.beacons.bearing_noise_std = deg2rad(2.0);  % Bearing white-noise std [rad] (2 deg)
+    config.beacons.update_period = 0.2;               % Global position update period [s] (5 Hz)
+    config.beacons.max_range = Inf;                   % Visibility range limit [m] (Inf = all visible)
+    config.beacons.seed = 101;                        % Deterministic RNG seed (integer)
+    config.beacons.debug = false;                     % Per-measurement beacon logging flag
+
     % Global Debug and Visualization Flags
     config.debug = true;               % High-level simulation progress logging
-    config.terminal.plot = true;       % Enable 10 dedicated post-simulation diagnostic figures
+    config.terminal.plot = true;       % Enable 12 dedicated post-simulation diagnostic figures
 end

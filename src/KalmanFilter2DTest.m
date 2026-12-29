@@ -1,8 +1,9 @@
 classdef KalmanFilter2DTest < matlab.unittest.TestCase
-    % KalmanFilter2DTest Unit tests for the 6-state dead-reckoning 2D EKF.
+    % KalmanFilter2DTest Unit tests for the 6-state 2D EKF.
     % Covers zero-noise trajectory tracking, dead-reckoning divergence with
-    % covariance growth, symmetry/PSD invariants, heading wrapping, closed-loop
-    % estimated-state feedback, and validation errors.
+    % covariance growth, symmetry/PSD invariants, heading wrapping, Joseph-form
+    % global position updates, closed-loop estimated-state feedback, and
+    % validation errors.
 
     properties
         Config struct = struct()
@@ -157,6 +158,7 @@ classdef KalmanFilter2DTest < matlab.unittest.TestCase
             config.terminal.plot = false;
             config.sim.t_end = 2.0;
             config.ekf.enabled = true;
+            config.beacons.enabled = false; % isolate IMU-only EKF covariance growth
 
             path = SplinePath2D(config.path.waypoints, config.path.ds, false);
             guidance = GuidanceController(config.guidance);
@@ -188,6 +190,47 @@ classdef KalmanFilter2DTest < matlab.unittest.TestCase
             posErr = hypot(hist.estimationError(1, :), hist.estimationError(2, :));
             testCase.verifyGreaterThan(max(posErr), 1e-6);
             testCase.verifyTrue(all(diff(sum(hist.covarianceDiag, 1)) >= -1e-10));
+        end
+
+        function testPositionUpdateShrinksCovarianceAndPreservesPSD(testCase)
+            ekf = KalmanFilter2D(testCase.Config);
+            for k = 1:20
+                ekf.predict([0.0; 0.0], 0.0, 0.01);
+            end
+            traceBefore = trace(ekf.P);
+            RPos = diag([0.04, 0.06]);
+
+            ekf.updatePosition([1.0; -0.5], RPos);
+
+            testCase.verifyLessThan(trace(ekf.P), traceBefore);
+            testCase.verifyLessThan(norm(ekf.P - ekf.P', 'fro'), 1e-12);
+            eigVals = eig(0.5 * (ekf.P + ekf.P'));
+            testCase.verifyGreaterThanOrEqual(min(eigVals), -1e-12);
+            testCase.verifyGreaterThan(ekf.x_hat(1), 0.0);
+            testCase.verifyLessThan(ekf.x_hat(2), 0.0);
+            testCase.verifyGreaterThanOrEqual(ekf.x_hat(3), -pi);
+            testCase.verifyLessThanOrEqual(ekf.x_hat(3), pi);
+
+            % Joseph form must keep covariance symmetric even after repeated use
+            for k = 1:5
+                ekf.updatePosition([1.0; -0.5], RPos);
+            end
+            testCase.verifyLessThan(norm(ekf.P - ekf.P', 'fro'), 1e-12);
+            testCase.verifyGreaterThanOrEqual(min(eig(0.5 * (ekf.P + ekf.P'))), -1e-12);
+        end
+
+        function testPositionUpdateValidationErrors(testCase)
+            ekf = KalmanFilter2D(testCase.Config);
+            testCase.verifyError(@() ekf.updatePosition([1.0; 2.0; 3.0], eye(2)), ...
+                'PIDProject:EKF:InvalidDimension');
+            testCase.verifyError(@() ekf.updatePosition(1.0, eye(2)), ...
+                'PIDProject:EKF:InvalidDimension');
+            testCase.verifyError(@() ekf.updatePosition([1.0; 2.0], eye(3)), ...
+                'PIDProject:EKF:InvalidDimension');
+            testCase.verifyError(@() ekf.updatePosition([1.0; 2.0], ...
+                [1.0, 0.2; 0.0, 1.0]), 'PIDProject:EKF:InvalidCovariance');
+            testCase.verifyError(@() ekf.updatePosition([1.0; 2.0], -eye(2)), ...
+                'PIDProject:EKF:InvalidCovariance');
         end
 
         function testValidationErrors(testCase)
