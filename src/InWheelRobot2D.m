@@ -87,8 +87,17 @@ classdef InWheelRobot2D < handle
             % dynamics Evaluates continuous-time state derivative x_dot.
             arguments
                 obj
-                state (6,1) double {mustBeFinite}
-                wheelThrusts (2,1) double {mustBeFinite}
+                state double {mustBeReal, mustBeFinite}
+                wheelThrusts double {mustBeReal, mustBeFinite}
+            end
+
+            if ~isequal(size(state), [6, 1])
+                error('PIDProject:Robot2D:InvalidDimension', ...
+                    'State vector must be a 6x1 column vector [x; y; psi; u; v; r].');
+            end
+            if ~isequal(size(wheelThrusts), [2, 1])
+                error('PIDProject:Robot2D:InvalidDimension', ...
+                    'Wheel thrusts must be a 2x1 column vector [F_L; F_R].');
             end
 
             psi = state(3);
@@ -122,8 +131,13 @@ classdef InWheelRobot2D < handle
             % step Advances robot state by dt [s] using classical RK4 integration.
             arguments
                 obj
-                wheelThrusts (2,1) double {mustBeFinite}
-                dt (1,1) double {mustBeFinite, mustBePositive}
+                wheelThrusts double {mustBeReal, mustBeFinite}
+                dt (1,1) double {mustBeReal, mustBeFinite, mustBePositive}
+            end
+
+            if ~isequal(size(wheelThrusts), [2, 1])
+                error('PIDProject:Robot2D:InvalidDimension', ...
+                    'Wheel thrusts must be a 2x1 column vector [F_L; F_R].');
             end
 
             s = obj.state;

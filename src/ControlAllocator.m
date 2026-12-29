@@ -82,7 +82,12 @@ classdef ControlAllocator < handle
             % allocate Maps desired [F_x; tau_z] to saturated [F_L; F_R] [N].
             arguments
                 obj
-                wrenchCmd (2,1) double {mustBeFinite}
+                wrenchCmd double {mustBeReal, mustBeFinite}
+            end
+
+            if ~isequal(size(wrenchCmd), [2, 1])
+                error('PIDProject:Allocator:InvalidDimension', ...
+                    'Command wrench must be a 2x1 column vector [F_x; tau_z].');
             end
 
             rawThrusts = obj.Binv * wrenchCmd;
@@ -99,7 +104,12 @@ classdef ControlAllocator < handle
             % invert Recovers actual [F_x; tau_z] from wheel thrusts [F_L; F_R].
             arguments
                 obj
-                wheelThrusts (2,1) double {mustBeFinite}
+                wheelThrusts double {mustBeReal, mustBeFinite}
+            end
+
+            if ~isequal(size(wheelThrusts), [2, 1])
+                error('PIDProject:Allocator:InvalidDimension', ...
+                    'Wheel thrusts must be a 2x1 column vector [F_L; F_R].');
             end
 
             wrenchActual = obj.B * wheelThrusts;
