@@ -12,6 +12,10 @@ function config = init_robot_params()
     %       Introduction to Autonomous Mobile Robots (2nd ed.). MIT Press.
     %   Fossen, T. I. (2011). Handbook of Marine Craft Hydrodynamics and
     %       Motion Control. Wiley.
+    %   Fossen, T. I. (2021). Handbook of Marine Craft Hydrodynamics and
+    %       Motion Control (2nd ed.). Wiley.
+    %   Coulter, R. C. (1992). Implementation of the Pure Pursuit Path
+    %       Tracking Algorithm. CMU-RI-TR-92-01, Carnegie Mellon University.
     %   Astrom, K. J., & Murray, R. M. (2008). Feedback Systems: An
     %       Introduction for Scientists and Engineers. Princeton University Press.
 
@@ -43,9 +47,33 @@ function config = init_robot_params()
     config.control.enableAntiWindup = true;  % Enable anti-windup clamping
     config.control.debug = false;            % Per-step controller logging flag
 
+    % Path Generation Parameters (Smooth C^2 Arc-Length Cubic Spline)
+    % Nx2 waypoint matrix [x_w, y_w] [m] defining an S-curve maneuver.
+    config.path.waypoints = [
+         0.0,  0.0;
+         4.0,  0.0;
+         8.0,  2.5;
+        12.0,  6.5;
+        16.0,  5.0;
+        20.0,  2.0;
+        24.0,  4.0
+    ];                                 % Waypoints [x_w, y_w] [m]
+    config.path.ds = 0.05;             % Spline sampling resolution [m]
+    config.path.T_nom = 16.0;          % Nominal cruise thrust [N]
+
+    % Guidance Parameters (Look-Ahead / Line-of-Sight Path Following)
+    config.guidance.L_d = 1.5;                   % Look-ahead distance [m]
+    config.guidance.T_nom = config.path.T_nom;   % Nominal cruise thrust [N]
+    config.guidance.r_goal = 0.50;               % Goal tolerance & slowdown radius [m]
+    config.guidance.k_kappa = 2.0;               % Curvature thrust slowdown gain [m]
+    config.guidance.k_ey = 0.25;                 % Cross-track thrust scaling gain [1/m]
+    config.guidance.useCrossTrackScaling = false;% Optional cross-track thrust taper
+    config.guidance.debug = false;               % Per-step guidance logging flag
+
     % Simulation Settings & Command Sequence (T_ref [N], theta_ref [rad])
-    % Exercises straight acceleration, +90 deg CCW turn, wrap-around across
-    % +-pi to -135 deg, and coast/brake deceleration.
+    % Command sequence is used in legacy schedule mode when no path/guidance
+    % objects are passed to Simulator (exercises straight accel, +90 deg CCW
+    % turn, wrap-around across +-pi to -135 deg, and coast deceleration).
     config.sim.dt = 0.02;                                        % Time step [s]
     config.sim.t_end = 20.0;                                     % Duration [s]
     config.sim.times = [0.0, 5.0, 10.0, 15.0];                   % Switch times [s]

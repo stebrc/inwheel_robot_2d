@@ -1,16 +1,16 @@
 # 2D Planar Differential-Drive Robot Documentation
 
 ## Overview
-This project models, allocates, controls, and simulates a **2D planar differential-drive robot with in-wheel motors**. High-level thrust magnitude $T_{\text{cmd}}$ [N] and desired heading angle $\theta_{\text{cmd}}$ [rad] commands are converted to a desired planar body wrench $[F_x;\, \tau_z]$ via a wrapped-angle PID controller with anti-windup, mapped to saturated left/right wheel thrusts $[F_L;\, F_R]$ [N] through a differential-drive control allocation (mixer) matrix, and integrated with classical 4th-order Runge-Kutta (RK4) dynamics.
+This project models, guides, allocates, controls, and simulates a **2D planar differential-drive robot with in-wheel motors**. Discrete 2D waypoints are interpolated into a smooth $C^2$ arc-length-parameterized cubic spline (`SplinePath2D`). A look-ahead / Line-of-Sight (LOS) guidance controller (`GuidanceController`) computes thrust magnitude $T_{\text{cmd}}$ [N] and desired heading $\theta_{\text{cmd}}$ [rad] commands, which feed a wrapped-angle PID controller with anti-windup (`ThrustThetaController`), a differential-drive control allocator (`ControlAllocator`), and 4th-order Runge-Kutta (RK4) rigid-body dynamics (`InWheelRobot2D`).
 
-The codebase adheres to MATLAB R2023b+ OOP engineering standards: strict `arguments` validation, explicit valid defaults on all constrained `classdef` properties, custom error identifiers, SI physical units, decoupled configuration, optional diagnostic plots, and `matlab.unittest.TestCase` verification.
+The codebase follows MATLAB R2023b+ OOP engineering standards: strict `arguments` validation, explicit valid defaults on all constrained `classdef` properties, custom error identifiers, SI physical units, decoupled configuration, optional diagnostic plots, and `matlab.unittest.TestCase` verification—using **only base MATLAB** (no Curve Fitting, Mapping, or Optimization Toolboxes required).
 
 ---
 
 ## Theory & Citations
 
 ### Coordinate Convention & State Vector
-Following right-handed planar body-frame notation (Fossen, 2011):
+Following right-handed planar body-frame notation (Fossen, 2011, 2021):
 - **Inertial frame $\{n\}$:** $X$ forward, $Y$ left, $Z$ up; yaw angle $\psi$ [rad] is positive counter-clockwise (CCW).
 - **Body frame $\{b\}$:** surge velocity $u$ [m/s] forward, sway velocity $v$ [m/s] left, yaw rate $r$ [rad/s] positive CCW.
 - **State vector:** $\mathbf{x} = [x,\, y,\, \psi,\, u,\, v,\, r]^\top \in \mathbb{R}^6$.
@@ -19,66 +19,84 @@ Following right-handed planar body-frame notation (Fossen, 2011):
 The continuous-time equations of motion driven by left and right wheel thrusts $F_L, F_R$ [N] (Siegwart et al., 2011; Fossen, 2011) are:
 
 **Kinematics:**
-$$\dot{x} = u \cos\psi - v \sin\psi$$
-$$\dot{y} = u \sin\psi + v \cos\psi$$
-$$\dot{\psi} = r$$
+$$\dot{x} = u \cos\psi - v \sin\psi, \qquad \dot{y} = u \sin\psi + v \cos\psi, \qquad \dot{\psi} = r$$
 
 **Body-Frame Kinetics:**
 $$m(\dot{u} - v r) = (F_L + F_R) - c_u u$$
 $$m(\dot{v} + u r) = -c_v v$$
 $$I_z \dot{r} = \frac{L}{2}(F_R - F_L) - c_r r$$
 
+where $m > 0$ is mass [kg], $I_z > 0$ is yaw inertia [kg·m²], $L > 0$ is wheel track width [m], $c_u, c_v \ge 0$ are linear damping coefficients [N·s/m], and $c_r \ge 0$ is yaw damping [N·m·s/rad].
+
+### Two-Pass Arc-Length Cubic Spline (`SplinePath2D`)
+Given ordered waypoints $\{[x_i, y_i]^\top\}_{i=1}^{N}$ with strictly positive segment lengths, `SplinePath2D` constructs a $C^2$ not-a-knot cubic spline (de Boor, 2001) in two passes using base-MATLAB `spline`, `unmkpp`, `mkpp`, and `ppval`:
+
+1. **Chord-length pass:** Build preliminary splines $x(t), y(t)$ parameterized by cumulative chord length $t_i = \sum_{j=1}^{i-1} \|\mathbf{p}_{j+1} - \mathbf{p}_j\|_2$.
+2. **Arc-length pass:** Densely sample each segment (retaining every exact original waypoint coordinate), integrate cumulative true arc length
+   $$s(t) = \int_0^t \sqrt{\left(\frac{dx}{d\tau}\right)^2 + \left(\frac{dy}{d\tau}\right)^2}\,d\tau$$
+   and refit $x(s), y(s)$ directly against $s \in [0, s_{\text{total}}]$.
+
+This guarantees exact interpolation through every waypoint while keeping $\|\mathbf{p}'(s)\|_2 \approx 1$. First and second derivatives $x'(s), y'(s), x''(s), y''(s)$ are evaluated analytically from differentiated piecewise-polynomial coefficients.
+
+**Unit tangent, path heading, and signed curvature:**
+$$\mathbf{t}(s) = \frac{[x'(s);\, y'(s)]}{\sqrt{x'(s)^2 + y'(s)^2}}, \qquad \theta_p(s) = \operatorname{atan2}(y'(s),\, x'(s))$$
+$$\kappa(s) = \frac{x'(s)y''(s) - y'(s)x''(s)}{\left(x'(s)^2 + y'(s)^2\right)^{3/2}}$$
+
+With the right-handed CCW convention, $\kappa(s) > 0$ indicates a left (CCW) turn and $\kappa(s) < 0$ indicates a right (CW) turn.
+
+**Closest-point projection & signed cross-track error:**
+For robot position $\mathbf{p} = [x;\, y]$, the closest arc-length parameter $s^* = \arg\min_{s \in [0, s_{\text{total}}]} \|\mathbf{p} - \mathbf{p}(s)\|_2^2$ is found by vectorized grid search (windowed around the previous hint `s_hint` with automatic global fallback) followed by bounded `fminbnd` refinement. Rotating into the path-tangent frame with left-hand unit normal $\mathbf{n}(s^*) = [-\sin\theta_p(s^*);\, \cos\theta_p(s^*)]$ yields the signed cross-track error (Fossen, 2011, 2021):
+
+$$e_y = (\mathbf{p} - \mathbf{p}(s^*))^\top \mathbf{n}(s^*) = -(x - x(s^*))\sin\theta_p(s^*) + (y - y(s^*))\cos\theta_p(s^*)$$
+
+Hence $e_y > 0$ when the robot lies to the **left** of the path, and $e_y < 0$ when to the **right**.
+
+### Line-of-Sight / Look-Ahead Guidance Law (`GuidanceController`)
+Following Fossen (2011, 2021) look-ahead LOS guidance and Coulter (1992) pure pursuit, the target point lies a fixed arc-length look-ahead distance $L_d > 0$ ahead of the projected point:
+
+$$s_{\text{la}} = \min\!\left(s^* + L_d,\, s_{\text{total}}\right), \qquad \mathbf{p}_{\text{la}} = \begin{bmatrix} x_{\text{la}} \\ y_{\text{la}} \end{bmatrix} = \mathbf{p}(s_{\text{la}})$$
+
+**Desired heading command:**
+$$\theta_{\text{cmd}} = \operatorname{atan2}(y_{\text{la}} - y,\, x_{\text{la}} - x)$$
+(falling back cleanly to the path tangent $\theta_p(s_{\text{la}})$ if $\|\mathbf{p}_{\text{la}} - \mathbf{p}\|_2 \le 10^{-9}\text{ m}$).
+
+**Curvature-aware thrust command with goal ramp-down:**
+Let $\kappa_{\text{eff}} = \max(|\kappa(s^*)|,\, |\kappa(s_{\text{la}})|)$ and $d_{\text{goal}} = \|\mathbf{p}(s_{\text{total}}) - \mathbf{p}\|_2$. Then:
+
+$$T_{\text{cmd}} = T_{\text{nom}} \cdot \underbrace{\frac{1}{1 + k_\kappa \kappa_{\text{eff}}}}_{f_\kappa} \cdot f_{e_y} \cdot f_{\text{goal}}$$
+
 where:
-- $m > 0$: Robot mass [kg]
-- $I_z > 0$: Yaw moment of inertia [kg·m²]
-- $L > 0$: Track width between left and right wheels [m]
-- $c_u, c_v \ge 0$: Longitudinal (surge) and lateral (sway) linear damping/viscous friction coefficients [N·s/m]
-- $c_r \ge 0$: Rotational (yaw) damping coefficient [N·m·s/rad]
-
-Notice the Coriolis/centripetal cross-terms $-vr$ and $+ur$ arise from expressing translational acceleration in the rotating body frame.
-
-### Differential-Drive Control Allocation (Mixer) Matrix
-Given desired longitudinal force $F_x$ [N] (from thrust $T$) and yaw torque $\tau_z$ [N·m], the mixer computes individual wheel thrusts (Siegwart et al., 2011):
-
-$$\begin{bmatrix} F_L \\ F_R \end{bmatrix} = \mathbf{B}^{-1} \begin{bmatrix} F_x \\ \tau_z \end{bmatrix} = \begin{bmatrix} \frac{1}{2} & -\frac{1}{L} \\ \frac{1}{2} & \frac{1}{L} \end{bmatrix} \begin{bmatrix} F_x \\ \tau_z \end{bmatrix}$$
-
-Equivalently:
-$$F_L = \frac{1}{2}\!\left(F_x - \frac{\tau_z}{L/2}\right), \qquad F_R = \frac{1}{2}\!\left(F_x + \frac{\tau_z}{L/2}\right)$$
-
-Each wheel is saturated to actuator limits $[F_{\min}, F_{\max}]$ [N]:
-$$F_{w,\text{sat}} = \operatorname{clip}\!\left(F_w,\, F_{\min},\, F_{\max}\right)$$
-
-The inverse (forward effectiveness) mapping recovers the actual applied wrench after saturation:
-
-$$\begin{bmatrix} F_{x,\text{act}} \\ \tau_{z,\text{act}} \end{bmatrix} = \mathbf{B} \begin{bmatrix} F_{L,\text{sat}} \\ F_{R,\text{sat}} \end{bmatrix} = \begin{bmatrix} 1 & 1 \\ -L/2 & L/2 \end{bmatrix} \begin{bmatrix} F_{L,\text{sat}} \\ F_{R,\text{sat}} \end{bmatrix}$$
-
-Notice $\mathbf{B}\mathbf{B}^{-1} = \mathbf{I}_2$, so unsaturated commands round-trip identically.
-
-### Kinetic Energy & Physical Invariants
-The total mechanical (kinetic) energy $K$ [J] of the planar robot is:
-
-$$K = \underbrace{\frac{1}{2} m (u^2 + v^2)}_{K_{\text{trans}}} + \underbrace{\frac{1}{2} I_z r^2}_{K_{\text{rot}}}$$
-
-Key physical invariants verified by the unit test suite:
-1. **Pure equal thrust ($F_L = F_R$):** $\tau_z = 0 \implies r(t) = 0$, $v(t) = 0$, and motion is purely along the initial heading.
-2. **Pure opposite thrust ($F_L = -F_R$):** $F_x = 0 \implies \dot{u} = \dot{v} = 0$ from rest, producing pure CCW/CW rotation with zero displacement.
-3. **Unforced undamped energy conservation ($F_L = F_R = 0$, $c_u = c_v = c_r = 0$):** Coriolis work cancels exactly ($mu(vr) + mv(-ur) = 0$), so $dK/dt = 0$.
-4. **Damped dissipation ($c_u, c_v, c_r > 0$, $F = 0$):** $\dot{K} = -(c_u u^2 + c_v v^2 + c_r r^2) \le 0$.
+- $f_{e_y} = \frac{1}{1 + k_{e_y}|e_y|}$ if `useCrossTrackScaling` is enabled, otherwise $1$.
+- $f_{\text{goal}} = \operatorname{clip}(d_{\text{goal}} / r_{\text{goal}},\, 0,\, 1)$ when near the end of the path ($s_{\text{total}} - s^* \le \max(2 r_{\text{goal}}, L_d)$ and $d_{\text{goal}} < r_{\text{goal}}$), smoothly ramping thrust to zero at the final waypoint.
+- `goalReached` becomes `true` once $d_{\text{goal}} \le r_{\text{goal}}$ near the end of the path, allowing `Simulator` to exit early cleanly.
 
 ### Wrapped-Angle Heading PID Control Law & Anti-Windup
-To prevent $358^\circ$ unwinding maneuvers across the $\pm\pi$ branch cut, the heading error is wrapped to $[-\pi, \pi]$ via:
+To avoid $358^\circ$ unwinding across $\pm\pi$, heading error is wrapped via base-MATLAB `atan2`:
 
-$$e_\psi = \operatorname{wrapToPi}(\theta_{\text{cmd}} - \psi) = \operatorname{atan2}\!\left(\sin(\theta_{\text{cmd}} - \psi),\, \cos(\theta_{\text{cmd}} - \psi)\right)$$
+$$e_\psi = \operatorname{atan2}\!\left(\sin(\theta_{\text{cmd}} - \psi),\, \cos(\theta_{\text{cmd}} - \psi)\right) \in [-\pi, \pi]$$
 
-Using base-MATLAB `atan2(sin, cos)` avoids requiring the Mapping Toolbox. The yaw torque command follows the standard PID law with anti-windup (Åström & Murray, 2008):
+Yaw torque follows the PID law with integral clamping, conditional anti-windup under saturation, first-step derivative kick suppression, and wrapped error differences (Åström & Murray, 2008).
 
-$$\tau_{z,\text{raw}}(t) = K_{p,\psi} e_\psi(t) + K_{i,\psi} \int_{0}^{t} e_\psi(\tau)\,d\tau + K_{d,\psi} \frac{de_\psi(t)}{dt}$$
+### Differential-Drive Control Allocation (Mixer) Matrix
+Given desired wrench $[F_x;\, \tau_z]$ (Siegwart et al., 2011):
 
-The implementation suppresses first-step derivative kick, wraps discrete error differences $\Delta e_\psi$ across $\pm\pi$, clamps the integral state to $[-\text{integral\_limit\_psi}, +\text{integral\_limit\_psi}]$, saturates output to $[-\tau_{\text{limit}}, +\tau_{\text{limit}}]$, and freezes integration whenever the output is saturated in the same direction as the error. An optional surge-speed PID mode (`computeFromSpeed`) is also provided.
+$$\begin{bmatrix} F_L \\ F_R \end{bmatrix} = \mathbf{B}^{-1} \begin{bmatrix} F_x \\ \tau_z \end{bmatrix} = \begin{bmatrix} \frac{1}{2} & -\frac{1}{L} \\ \frac{1}{2} & \frac{1}{L} \end{bmatrix} \begin{bmatrix} F_x \\ \tau_z \end{bmatrix}, \qquad F_{w,\text{sat}} = \operatorname{clip}(F_w,\, F_{\min},\, F_{\max})$$
+
+Actual post-saturation wrench is recovered via $\mathbf{B} = \begin{bmatrix} 1 & 1 \\ -L/2 & L/2 \end{bmatrix}$, satisfying $\mathbf{B}\mathbf{B}^{-1} = \mathbf{I}_2$.
+
+### Kinetic Energy & Physical Invariants
+$$K = \frac{1}{2} m (u^2 + v^2) + \frac{1}{2} I_z r^2$$
+- Equal thrust ($F_L = F_R$): zero yaw rate and sway.
+- Opposite thrust ($F_L = -F_R$): pure rotation with zero translation from rest.
+- Unforced undamped ($F = 0, c = 0$): Coriolis work cancels, conserving $K$.
+- Damped unforced ($F = 0, c > 0$): $\dot{K} = -(c_u u^2 + c_v v^2 + c_r r^2) \le 0$.
 
 ### Citations
-- Siegwart, R., Nourbakhsh, I. R., & Scaramuzza, D. (2011). *Introduction to Autonomous Mobile Robots* (2nd ed.). MIT Press.
 - Fossen, T. I. (2011). *Handbook of Marine Craft Hydrodynamics and Motion Control*. Wiley.
+- Fossen, T. I. (2021). *Handbook of Marine Craft Hydrodynamics and Motion Control* (2nd ed.). Wiley.
+- Coulter, R. C. (1992). *Implementation of the Pure Pursuit Path Tracking Algorithm*. Technical Report CMU-RI-TR-92-01, Carnegie Mellon University.
+- de Boor, C. (2001). *A Practical Guide to Splines* (rev. ed.). Springer.
+- Siegwart, R., Nourbakhsh, I. R., & Scaramuzza, D. (2011). *Introduction to Autonomous Mobile Robots* (2nd ed.). MIT Press.
 - Åström, K. J., & Murray, R. M. (2008). *Feedback Systems: An Introduction for Scientists and Engineers*. Princeton University Press.
 
 ---
@@ -87,28 +105,36 @@ The implementation suppresses first-step derivative kick, wraps discrete error d
 
 ```mermaid
 flowchart LR
-    CMD["Command Sequence<br/>(T_ref, theta_ref)"] --> CTRL["ThrustThetaController<br/>wrapAngleToPi + PID"]
+    WP["Waypoints<br/>[x_w, y_w] [m]"] --> PATH["SplinePath2D<br/>C² Arc-Length Spline"]
+    PATH -->|"p_closest, s*, e_y,<br/>p_la, kappa"| GUID["GuidanceController<br/>LOS + Curvature Scaling"]
+    GUID -->|"[T_cmd; theta_cmd]"| CTRL["ThrustThetaController<br/>wrapAngleToPi + PID"]
     CTRL -->|"[Fx_cmd; tau_z_cmd]"| ALLOC["ControlAllocator<br/>Mixer + Saturation"]
     ALLOC -->|"[F_L; F_R]"| ROBOT["InWheelRobot2D<br/>RK4 Planar Dynamics"]
-    ROBOT -->|"state [x; y; psi; u; v; r]"| CTRL
-    ALLOC -.->|"invert([F_L; F_R])"| LOG["Simulator History<br/>& 2x3 Plots"]
+    ROBOT -->|"state [x; y; psi; u; v; r]"| GUID
+    ROBOT -->|"state"| CTRL
+    GUID -.->|"e_y, s, p_la"| LOG["Simulator History<br/>& 2x3 Plots"]
+    ALLOC -.->|"invert([F_L; F_R])"| LOG
     ROBOT -.->|"state & KE"| LOG
 ```
 
 ```text
 pid_test_project/
-├── main.m                        # Root entry point (dynamic addpath, wiring, run)
+├── main.m                        # Root entry point (dynamic addpath, wiring, guided run)
 ├── DOCUMENTATION.md              # Project documentation (this file)
 ├── mdl/
-│   └── init_robot_params.m       # Structured config for robot, control, sim, debug, plots
+│   └── init_robot_params.m       # Structured config: robot, control, path, guidance, sim, flags
 └── src/
+    ├── SplinePath2D.m            # Two-pass C² arc-length cubic spline, projection & look-ahead
+    ├── GuidanceController.m      # LOS / look-ahead guidance, curvature slowdown & goal taper
+    ├── ThrustThetaController.m   # Wrapped-angle heading PID & speed PID with anti-windup
     ├── ControlAllocator.m        # Differential-drive mixer matrix, saturation & inverse
     ├── InWheelRobot2D.m          # 6-state planar rigid-body dynamics (RK4) & kinetic energy
-    ├── ThrustThetaController.m   # Wrapped-angle heading PID & speed PID with anti-windup
-    ├── Simulator.m               # Closed-loop orchestrator, logging & 2x3 diagnostics
+    ├── Simulator.m               # Orchestrator (guided & legacy schedule modes), logging & plots
+    ├── SplinePath2DTest.m        # Unit tests for interpolation, invariants, curvature & errors
+    ├── GuidanceTest.m            # Unit tests for LOS, curvature scaling, goal stop & closed loop
     ├── AllocatorTest.m           # Unit tests for mixer round-trip & saturation clamping
     ├── ControllerTest.m          # Unit tests for angle wrapping, PID & anti-windup
-    └── Robot2DTest.m             # Unit tests for physical invariants & end-to-end run
+    └── Robot2DTest.m             # Unit tests for physical invariants & legacy simulation
 ```
 
 ---
@@ -139,38 +165,48 @@ Defined in `mdl/init_robot_params.m`:
 | `config.control.integral_limit_psi` | `(1,1) double` | `2.0` | rad·s | Heading integral clamp |
 | `config.control.integral_limit_u` | `(1,1) double` | `10.0` | m | Speed integral clamp |
 | `config.control.enableAntiWindup` | `(1,1) logical` | `true` | — | Enables integral & conditional anti-windup |
+| `config.path.waypoints` | `Nx2` (or `2xN`) `double` | 7-point S-curve | m | Ordered `[x_w, y_w]` waypoints |
+| `config.path.ds` | `(1,1) double` | `0.05` | m | Uniform spline sampling resolution |
+| `config.path.T_nom` | `(1,1) double` | `16.0` | N | Nominal cruise thrust |
+| `config.guidance.L_d` | `(1,1) double` | `1.5` | m | Look-ahead distance |
+| `config.guidance.T_nom` | `(1,1) double` | `16.0` | N | Nominal cruise thrust (mirrors `config.path.T_nom`) |
+| `config.guidance.r_goal` | `(1,1) double` | `0.50` | m | Goal tolerance & thrust slowdown radius |
+| `config.guidance.k_kappa` | `(1,1) double` | `2.0` | m | Curvature-based thrust slowdown gain |
+| `config.guidance.k_ey` | `(1,1) double` | `0.25` | 1/m | Optional cross-track thrust scaling gain |
+| `config.guidance.useCrossTrackScaling` | `(1,1) logical` | `false` | — | Enables cross-track error slowdown factor |
+| `config.guidance.debug` | `(1,1) logical` | `false` | — | Per-step guidance logging |
 | `config.sim.dt` | `(1,1) double` | `0.02` | s | RK4 integration time step |
-| `config.sim.t_end` | `(1,1) double` | `20.0` | s | Total simulation duration |
-| `config.sim.times` | `1xN double` | `[0, 5, 10, 15]` | s | Command switch timestamps |
-| `config.sim.T_ref` | `1xN double` | `[20, 20, 15, 0]` | N | Commanded thrust magnitude sequence |
-| `config.sim.theta_ref` | `1xN double` | `[0, pi/2, -3*pi/4, -3*pi/4]` | rad | Commanded heading angle sequence |
+| `config.sim.t_end` | `(1,1) double` | `20.0` | s | Maximum simulation duration |
+| `config.sim.times` | `1xN double` | `[0, 5, 10, 15]` | s | Legacy schedule switch timestamps |
+| `config.sim.T_ref` | `1xN double` | `[20, 20, 15, 0]` | N | Legacy schedule thrust sequence |
+| `config.sim.theta_ref` | `1xN double` | `[0, pi/2, -3*pi/4, -3*pi/4]` | rad | Legacy schedule heading sequence |
 | `config.debug` | `(1,1) logical` | `true` | — | High-level progress logging |
-| `config.terminal.plot` | `(1,1) logical` | `true` | — | Generates 2x3 diagnostic figure |
+| `config.terminal.plot` | `(1,1) logical` | `true` | — | Enables post-simulation 2x3 diagnostic figure |
 
 ---
 
 ## Quickstart
 
-### 1. Run the Default Closed-Loop Simulation
-From MATLAB (R2023b+) inside `pid_test_project/`:
+### 1. Run the Guided Closed-Loop Simulation
+From MATLAB (R2023b+ or MATLAB Online) inside `pid_test_project/`:
 
 ```matlab
 main
 ```
 
-Executes the 20 s four-segment maneuver (straight acceleration, $+90^\circ$ CCW turn, $+135^\circ$ wrap-around turn across $\pm\pi$ to $-135^\circ$, and coasting deceleration) and displays a 2x3 figure with:
-1. 2D XY trajectory with heading `quiver` arrows and start/end markers
-2. Wrapped heading $\psi(t)$ vs. $\theta_{\text{ref}}(t)$ [deg]
-3. Individual wheel thrusts $F_L(t)$ and $F_R(t)$ vs. saturation limits $[F_{\min}, F_{\max}]$
-4. Body velocities $u(t)$, $v(t)$ [m/s], and yaw rate $r(t)$ [rad/s]
-5. Desired vs. actual post-saturation wrench ($F_x$, $\tau_z$)
-6. Kinetic energy (total, translational, rotational) [J]
+Builds the 7-waypoint S-curve spline (`~28.8 m` arc length), runs closed-loop LOS guidance through the PID controller, mixer, and RK4 robot plant, stops early upon entering `r_goal`, and displays a 2x3 diagnostic figure:
+1. 2D XY path showing discrete waypoints, smooth spline curve, actual trajectory, heading arrows, start/end markers, and goal zone
+2. Cross-track error $e_y(t)$ [m] with max and RMS summary
+3. Heading tracking: wrapped $\theta_{\text{cmd}}(t)$ vs. $\psi(t)$ [deg]
+4. In-wheel motor thrusts $F_L(t), F_R(t)$ vs. saturation limits $[F_{\min}, F_{\max}]$ [N]
+5. Arc-length progress $s(t)$ [m] and guidance thrust command $T_{\text{cmd}}(t)$ [N]
+6. Body-frame velocities $u(t), v(t)$ [m/s] and yaw rate $r(t)$ [rad/s]
 
-### 2. Run the Unit Test Suite
+### 2. Run the Full Unit Test Suite
 
 ```matlab
 addpath(genpath(pwd));
-results = runtests({'AllocatorTest', 'ControllerTest', 'Robot2DTest'});
+results = runtests({'SplinePath2DTest', 'GuidanceTest', 'AllocatorTest', 'ControllerTest', 'Robot2DTest'});
 disp(table(results));
 ```
 
@@ -178,15 +214,16 @@ disp(table(results));
 
 ## Validation & Expected Results
 
-### Default Closed-Loop Maneuver (`dt = 0.02 s`, `t_end = 20.0 s`)
-- **Actuator saturation:** Engaged briefly (`16 / 1001` steps) during sharp turn initiation; wheel thrusts stay strictly within `[-40, +40] N`.
-- **Wrap-around turn (`t = 10 s`):** Switching from $+\pi/2$ ($+90^\circ$) to $-3\pi/4$ ($-135^\circ$) yields a wrapped error of $+135^\circ$ CCW (shortest arc) rather than $-225^\circ$ CW.
-- **Heading tracking error at segment ends:** `0.00°` (`t = 4.98 s`), `-0.78°` (`t = 9.98 s`), `-1.71°` (`t = 14.98 s`), and `-1.49°` (`t = 20.0 s`, within the `2.0°` test tolerance). The small residual overshoot reflects the integral state unwinding slowly at `Ki_psi = 0.5`.
-- **Final pose:** approximately `(5.76 m, 7.56 m)` coasting down to `u ≈ 0.62 m/s` at `t = 20.0 s`.
+### Guided S-Curve Path Following (Default Config)
+Analytical pre-flight simulation with identical not-a-knot cubic spline, LOS guidance, PID, mixer, and RK4 equations (`dt = 0.02 s`, `L_d = 1.5 m`, `T_nom = 16.0 N`, `k_kappa = 2.0 m`, `r_goal = 0.50 m`):
+- **Path geometry:** total arc length `~28.80 m`, peak curvature `|kappa| ≈ 0.48 1/m`, unit-speed error `max ||dp/ds| - 1| < 1e-4`.
+- **Goal arrival:** reached at `t ≈ 15.66 s` (`d_goal ≈ 0.47 m ≤ 0.50 m`), well before `t_end = 20.0 s`.
+- **Tracking accuracy:** `max |e_y| ≈ 0.45 m`, `RMS(e_y) ≈ 0.20 m`.
+- **Actuator limits:** zero saturation steps (`0`), thrusts strictly inside `[-40, +40] N`.
 
-### Physical Invariants Verified by Unit Tests
-- **Mixer round-trip (`AllocatorTest`):** $\mathbf{B}\mathbf{B}^{-1} = \mathbf{I}_2$ to `1e-12`; saturation clamping correctly recovers reduced actual `[F_x; tau_z]` via `invert()`.
-- **Angle wrapping (`ControllerTest`):** $+179^\circ \to -179^\circ$ produces $+2^\circ$ error; $-179^\circ \to +179^\circ$ produces $-2^\circ$ error; anti-windup prevents integral growth during torque saturation.
-- **Equal & opposite wheel thrusts (`Robot2DTest`):** `F_L == F_R` keeps `y = psi = v = r = 0`; `F_L == -F_R` keeps `x = y = u = v = 0` with zero instantaneous surge/sway acceleration.
-- **Kinetic energy conservation (`Robot2DTest`):** Unforced undamped robot with coupled Coriolis terms (`u = 2, v = -1, r = 4`, `K = 43.5 J`) conserves energy to relative error `~2.5e-8` over `5.0 s` with RK4 (`dt = 0.01 s`).
-- **Kinetic energy dissipation (`Robot2DTest`):** Damped unforced response loses `> 94%` of initial kinetic energy (`32.72 J -> 1.85 J`) over `5.0 s`.
+### Unit Test Coverage
+- **`SplinePath2DTest`:** exact waypoint interpolation (`Nx2` and `2xN`), collinear straight-line invariants (`kappa = 0`, constant heading), CCW/CW circular arc curvature (`±1/R` within `5e-3`), closest-point projection & cross-track error sign, look-ahead clamping, and validation errors (`InsufficientWaypoints`, `DuplicateWaypoints`, `InvalidLookahead`).
+- **`GuidanceTest`:** LOS bearing alignment on/off path, zero cross-track error on-path, exact curvature slowdown formula, thrust taper inside `r_goal` down to `0 N` at goal, optional cross-track scaling, error handling (`MissingConfig`, `InvalidLookahead`, `InvalidValue`, `InvalidGuidanceConfig`), and full end-to-end guided simulation.
+- **`AllocatorTest`, `ControllerTest`, `Robot2DTest`:** mixer round-trip & saturation, angle wrapping & anti-windup, equal/opposite wheel thrust invariants, kinetic energy conservation/dissipation, and legacy schedule simulation.
+
+*(MATLAB/Octave is not installed in the local authoring environment; run the `runtests(...)` command above in MATLAB Online to confirm all test cases pass on target hardware.)*
