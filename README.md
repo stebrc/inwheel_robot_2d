@@ -73,11 +73,11 @@ $$
 With the right-handed CCW convention, $\kappa(s) > 0$ indicates a left (CCW) turn and $\kappa(s) < 0$ indicates a right (CW) turn.
 
 **Closest-point projection & signed cross-track error:**
-For robot position $\mathbf{p} = [x;\, y]$, the closest arc-length parameter $`s^{*} = \arg\min_{s \in [0, s_{\text{total}}]} \|\mathbf{p} - \mathbf{p}(s)\|_2^2`$ is found by vectorized grid search (windowed around the previous hint `s_hint` with automatic global fallback) followed by bounded `fminbnd` refinement. Rotating into the path-tangent frame with left-hand unit normal $`\mathbf{n}(s^{*}) = [-\sin\theta_p(s^{*});\, \cos\theta_p(s^{*})]`$ yields the signed cross-track error (Fossen, 2011, 2021):
+For robot position $\mathbf{p} = [x;\, y]$, the closest arc-length parameter $s^\star = \arg\min_{s \in [0, s_{\text{total}}]} \|\mathbf{p} - \mathbf{p}(s)\|_2^2$ is found by vectorized grid search (windowed around the previous hint `s_hint` with automatic global fallback) followed by bounded `fminbnd` refinement. Rotating into the path-tangent frame with left-hand unit normal $\mathbf{n}(s^\star) = [-\sin\theta_p(s^\star);\, \cos\theta_p(s^\star)]$ yields the signed cross-track error (Fossen, 2011, 2021):
 
 
 $$
-e_y = (\mathbf{p} - \mathbf{p}(s^{*}))^\top \mathbf{n}(s^{*}) = -(x - x(s^{*}))\sin\theta_p(s^{*}) + (y - y(s^{*}))\cos\theta_p(s^{*})
+e_y = (\mathbf{p} - \mathbf{p}(s^\star))^\top \mathbf{n}(s^\star) = -(x - x(s^\star))\sin\theta_p(s^\star) + (y - y(s^\star))\cos\theta_p(s^\star)
 $$
 
 
@@ -88,7 +88,7 @@ Following Fossen (2011, 2021) look-ahead LOS guidance and Coulter (1992) pure pu
 
 
 $$
-s_{\text{la}} = \min\!\left(s^{*} + L_d,\, s_{\text{total}}\right), \qquad \mathbf{p}_{\text{la}} = \begin{bmatrix} x_{\text{la}} \\ y_{\text{la}} \end{bmatrix} = \mathbf{p}(s_{\text{la}})
+s_{\text{la}} = \min\!\left(s^\star + L_d,\, s_{\text{total}}\right), \qquad \mathbf{p}_{\text{la}} = \begin{bmatrix} x_{\text{la}} \\ y_{\text{la}} \end{bmatrix} = \mathbf{p}(s_{\text{la}})
 $$
 
 
@@ -101,7 +101,7 @@ $$
 (falling back cleanly to the path tangent $\theta_p(s_{\text{la}})$ if $\|\mathbf{p}_{\text{la}} - \mathbf{p}\|_2 \le 10^{-9}\text{ m}$).
 
 **Curvature-aware thrust command with goal ramp-down:**
-Let $`\kappa_{\text{eff}} = \max(|\kappa(s^{*})|,\, |\kappa(s_{\text{la}})|)`$ and $d_{\text{goal}} = \|\mathbf{p}(s_{\text{total}}) - \mathbf{p}\|_2$. Then:
+Let $\kappa_{\text{eff}} = \max(|\kappa(s^\star)|,\, |\kappa(s_{\text{la}})|)$ and $d_{\text{goal}} = \|\mathbf{p}(s_{\text{total}}) - \mathbf{p}\|_2$. Then:
 
 
 $$
@@ -111,7 +111,7 @@ $$
 
 where:
 - $f_{e_y} = \frac{1}{1 + k_{e_y}|e_y|}$ if `useCrossTrackScaling` is enabled, otherwise $1$.
-- $f_{\text{goal}} = \mathrm{clip}(d_{\text{goal}} / r_{\text{goal}},\, 0,\, 1)$ when near the end of the path ($`s_{\text{total}} - s^{*} \le \max(2 r_{\text{goal}}, L_d)`$ and $d_{\text{goal}} < r_{\text{goal}}$), smoothly ramping thrust to zero at the final waypoint.
+- $f_{\text{goal}} = \mathrm{clip}(d_{\text{goal}} / r_{\text{goal}},\, 0,\, 1)$ when near the end of the path ($s_{\text{total}} - s^\star \le \max(2 r_{\text{goal}}, L_d)$ and $d_{\text{goal}} < r_{\text{goal}}$), smoothly ramping thrust to zero at the final waypoint.
 - `goalReached` becomes `true` once $d_{\text{goal}} \le r_{\text{goal}}$ near the end of the path, allowing `Simulator` to exit early cleanly.
 
 ### Wrapped-Angle Heading PID Control Law & Anti-Windup
