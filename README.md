@@ -39,48 +39,48 @@ Given ordered waypoints $\{[x_i, y_i]^\top\}_{i=1}^{N}$ with strictly positive s
 This guarantees exact interpolation through every waypoint while keeping $\|\mathbf{p}'(s)\|_2 \approx 1$. First and second derivatives $x'(s), y'(s), x''(s), y''(s)$ are evaluated analytically from differentiated piecewise-polynomial coefficients.
 
 **Unit tangent, path heading, and signed curvature:**
-$$\mathbf{t}(s) = \frac{[x'(s);\, y'(s)]}{\sqrt{x'(s)^2 + y'(s)^2}}, \qquad \theta_p(s) = \operatorname{atan2}(y'(s),\, x'(s))$$
+$$\mathbf{t}(s) = \frac{[x'(s);\, y'(s)]}{\sqrt{x'(s)^2 + y'(s)^2}}, \qquad \theta_p(s) = \mathrm{atan2}(y'(s),\, x'(s))$$
 $$\kappa(s) = \frac{x'(s)y''(s) - y'(s)x''(s)}{\left(x'(s)^2 + y'(s)^2\right)^{3/2}}$$
 
 With the right-handed CCW convention, $\kappa(s) > 0$ indicates a left (CCW) turn and $\kappa(s) < 0$ indicates a right (CW) turn.
 
 **Closest-point projection & signed cross-track error:**
-For robot position $\mathbf{p} = [x;\, y]$, the closest arc-length parameter $s^* = \arg\min_{s \in [0, s_{\text{total}}]} \|\mathbf{p} - \mathbf{p}(s)\|_2^2$ is found by vectorized grid search (windowed around the previous hint `s_hint` with automatic global fallback) followed by bounded `fminbnd` refinement. Rotating into the path-tangent frame with left-hand unit normal $\mathbf{n}(s^*) = [-\sin\theta_p(s^*);\, \cos\theta_p(s^*)]$ yields the signed cross-track error (Fossen, 2011, 2021):
+For robot position $\mathbf{p} = [x;\, y]$, the closest arc-length parameter $s^{*} = \arg\min_{s \in [0, s_{\text{total}}]} \|\mathbf{p} - \mathbf{p}(s)\|_2^2$ is found by vectorized grid search (windowed around the previous hint `s_hint` with automatic global fallback) followed by bounded `fminbnd` refinement. Rotating into the path-tangent frame with left-hand unit normal $\mathbf{n}(s^{*}) = [-\sin\theta_p(s^{*});\, \cos\theta_p(s^{*})]$ yields the signed cross-track error (Fossen, 2011, 2021):
 
-$$e_y = (\mathbf{p} - \mathbf{p}(s^*))^\top \mathbf{n}(s^*) = -(x - x(s^*))\sin\theta_p(s^*) + (y - y(s^*))\cos\theta_p(s^*)$$
+$$e_y = (\mathbf{p} - \mathbf{p}(s^{*}))^\top \mathbf{n}(s^{*}) = -(x - x(s^{*}))\sin\theta_p(s^{*}) + (y - y(s^{*}))\cos\theta_p(s^{*})$$
 
 Hence $e_y > 0$ when the robot lies to the **left** of the path, and $e_y < 0$ when to the **right**.
 
 ### Line-of-Sight / Look-Ahead Guidance Law (`GuidanceController`)
 Following Fossen (2011, 2021) look-ahead LOS guidance and Coulter (1992) pure pursuit, the target point lies a fixed arc-length look-ahead distance $L_d > 0$ ahead of the projected point:
 
-$$s_{\text{la}} = \min\!\left(s^* + L_d,\, s_{\text{total}}\right), \qquad \mathbf{p}_{\text{la}} = \begin{bmatrix} x_{\text{la}} \\ y_{\text{la}} \end{bmatrix} = \mathbf{p}(s_{\text{la}})$$
+$$s_{\text{la}} = \min\!\left(s^{*} + L_d,\, s_{\text{total}}\right), \qquad \mathbf{p}_{\text{la}} = \begin{bmatrix} x_{\text{la}} \\ y_{\text{la}} \end{bmatrix} = \mathbf{p}(s_{\text{la}})$$
 
 **Desired heading command:**
-$$\theta_{\text{cmd}} = \operatorname{atan2}(y_{\text{la}} - y,\, x_{\text{la}} - x)$$
+$$\theta_{\text{cmd}} = \mathrm{atan2}(y_{\text{la}} - y,\, x_{\text{la}} - x)$$
 (falling back cleanly to the path tangent $\theta_p(s_{\text{la}})$ if $\|\mathbf{p}_{\text{la}} - \mathbf{p}\|_2 \le 10^{-9}\text{ m}$).
 
 **Curvature-aware thrust command with goal ramp-down:**
-Let $\kappa_{\text{eff}} = \max(|\kappa(s^*)|,\, |\kappa(s_{\text{la}})|)$ and $d_{\text{goal}} = \|\mathbf{p}(s_{\text{total}}) - \mathbf{p}\|_2$. Then:
+Let $\kappa_{\text{eff}} = \max(|\kappa(s^{*})|,\, |\kappa(s_{\text{la}})|)$ and $d_{\text{goal}} = \|\mathbf{p}(s_{\text{total}}) - \mathbf{p}\|_2$. Then:
 
 $$T_{\text{cmd}} = T_{\text{nom}} \cdot \underbrace{\frac{1}{1 + k_\kappa \kappa_{\text{eff}}}}_{f_\kappa} \cdot f_{e_y} \cdot f_{\text{goal}}$$
 
 where:
 - $f_{e_y} = \frac{1}{1 + k_{e_y}|e_y|}$ if `useCrossTrackScaling` is enabled, otherwise $1$.
-- $f_{\text{goal}} = \operatorname{clip}(d_{\text{goal}} / r_{\text{goal}},\, 0,\, 1)$ when near the end of the path ($s_{\text{total}} - s^* \le \max(2 r_{\text{goal}}, L_d)$ and $d_{\text{goal}} < r_{\text{goal}}$), smoothly ramping thrust to zero at the final waypoint.
+- $f_{\text{goal}} = \mathrm{clip}(d_{\text{goal}} / r_{\text{goal}},\, 0,\, 1)$ when near the end of the path ($s_{\text{total}} - s^{*} \le \max(2 r_{\text{goal}}, L_d)$ and $d_{\text{goal}} < r_{\text{goal}}$), smoothly ramping thrust to zero at the final waypoint.
 - `goalReached` becomes `true` once $d_{\text{goal}} \le r_{\text{goal}}$ near the end of the path, allowing `Simulator` to exit early cleanly.
 
 ### Wrapped-Angle Heading PID Control Law & Anti-Windup
 To avoid $358^\circ$ unwinding across $\pm\pi$, heading error is wrapped via base-MATLAB `atan2`:
 
-$$e_\psi = \operatorname{atan2}\!\left(\sin(\theta_{\text{cmd}} - \psi),\, \cos(\theta_{\text{cmd}} - \psi)\right) \in [-\pi, \pi]$$
+$$e_\psi = \mathrm{atan2}\!\left(\sin(\theta_{\text{cmd}} - \psi),\, \cos(\theta_{\text{cmd}} - \psi)\right) \in [-\pi, \pi]$$
 
 Yaw torque follows the PID law with integral clamping, conditional anti-windup under saturation, first-step derivative kick suppression, and wrapped error differences (Åström & Murray, 2008).
 
 ### Differential-Drive Control Allocation (Mixer) Matrix
 Given desired wrench $[F_x;\, \tau_z]$ (Siegwart et al., 2011):
 
-$$\begin{bmatrix} F_L \\ F_R \end{bmatrix} = \mathbf{B}^{-1} \begin{bmatrix} F_x \\ \tau_z \end{bmatrix} = \begin{bmatrix} \frac{1}{2} & -\frac{1}{L} \\ \frac{1}{2} & \frac{1}{L} \end{bmatrix} \begin{bmatrix} F_x \\ \tau_z \end{bmatrix}, \qquad F_{w,\text{sat}} = \operatorname{clip}(F_w,\, F_{\min},\, F_{\max})$$
+$$\begin{bmatrix} F_L \\ F_R \end{bmatrix} = \mathbf{B}^{-1} \begin{bmatrix} F_x \\ \tau_z \end{bmatrix} = \begin{bmatrix} \frac{1}{2} & -\frac{1}{L} \\ \frac{1}{2} & \frac{1}{L} \end{bmatrix} \begin{bmatrix} F_x \\ \tau_z \end{bmatrix}, \qquad F_{w,\text{sat}} = \mathrm{clip}(F_w,\, F_{\min},\, F_{\max})$$
 
 Actual post-saturation wrench is recovered via $\mathbf{B} = \begin{bmatrix} 1 & 1 \\ -L/2 & L/2 \end{bmatrix}$, satisfying $\mathbf{B}\mathbf{B}^{-1} = \mathbf{I}_2$.
 
