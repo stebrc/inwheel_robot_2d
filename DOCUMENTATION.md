@@ -129,7 +129,7 @@ pid_test_project/
     ├── ThrustThetaController.m   # Wrapped-angle heading PID & speed PID with anti-windup
     ├── ControlAllocator.m        # Differential-drive mixer matrix, saturation & inverse
     ├── InWheelRobot2D.m          # 6-state planar rigid-body dynamics (RK4) & kinetic energy
-    ├── Simulator.m               # Orchestrator (guided & legacy schedule modes), logging & plots
+    ├── Simulator.m               # Orchestrator (guided & legacy schedule modes), logging & 7 figs
     ├── SplinePath2DTest.m        # Unit tests for interpolation, invariants, curvature & errors
     ├── GuidanceTest.m            # Unit tests for LOS, curvature scaling, goal stop & closed loop
     ├── AllocatorTest.m           # Unit tests for mixer round-trip & saturation clamping
@@ -181,7 +181,7 @@ Defined in `mdl/init_robot_params.m`:
 | `config.sim.T_ref` | `1xN double` | `[20, 20, 15, 0]` | N | Legacy schedule thrust sequence |
 | `config.sim.theta_ref` | `1xN double` | `[0, pi/2, -3*pi/4, -3*pi/4]` | rad | Legacy schedule heading sequence |
 | `config.debug` | `(1,1) logical` | `true` | — | High-level progress logging |
-| `config.terminal.plot` | `(1,1) logical` | `true` | — | Enables post-simulation 2x3 diagnostic figure |
+| `config.terminal.plot` | `(1,1) logical` | `true` | — | Enables 7 dedicated post-simulation diagnostic figures |
 
 ---
 
@@ -194,13 +194,17 @@ From MATLAB (R2023b+ or MATLAB Online) inside `pid_test_project/`:
 main
 ```
 
-Builds the 7-waypoint S-curve spline (`~28.8 m` arc length), runs closed-loop LOS guidance through the PID controller, mixer, and RK4 robot plant, stops early upon entering `r_goal`, and displays a 2x3 diagnostic figure:
-1. 2D XY path showing discrete waypoints, smooth spline curve, actual trajectory, heading arrows, start/end markers, and goal zone
-2. Cross-track error $e_y(t)$ [m] with max and RMS summary
-3. Heading tracking: wrapped $\theta_{\text{cmd}}(t)$ vs. $\psi(t)$ [deg]
-4. In-wheel motor thrusts $F_L(t), F_R(t)$ vs. saturation limits $[F_{\min}, F_{\max}]$ [N]
-5. Arc-length progress $s(t)$ [m] and guidance thrust command $T_{\text{cmd}}(t)$ [N]
-6. Body-frame velocities $u(t), v(t)$ [m/s] and yaw rate $r(t)$ [rad/s]
+Builds the 7-waypoint S-curve spline (`~28.8 m` arc length), runs closed-loop LOS guidance through the PID controller, mixer, and RK4 robot plant, stops early upon entering `r_goal`, and opens **7 dedicated standalone diagnostic figures** (no subplot grids, gated behind `config.terminal.plot`):
+
+1. **Fig 1 — 2D XY Path Following & Orientation Vectors:** discrete waypoints, smooth spline curve, actual trajectory, goal zone circle, Start/End markers, and fixed-length heading ($\psi$, orange) and course ($\chi$, cyan) `quiver` arrows with `axis equal`.
+2. **Fig 2 — Angle Tracking:** consistently aligned/unwrapped path tangent $\theta_p(t)$, LOS command $\theta_{\text{cmd}}(t)$, robot heading $\psi(t)$, and course angle $\chi(t)$ [deg] vs. time.
+3. **Fig 3 — Sideslip Angle & Curvature Coupling:** dual-axis plot of sideslip $\beta(t)$ [deg] and signed path curvature $\kappa(t)$ [1/m] vs. time.
+4. **Fig 4 — Cross-Track & Heading Errors:** dual-axis plot of $e_y(t)$ [m] and wrapped $e_\psi(t)$ [deg] vs. time with a zero reference line.
+5. **Fig 5 — Body-Frame Velocities:** surge $u(t)$ and sway $v(t)$ [m/s] (left axis) with yaw rate $r(t)$ [rad/s] (right axis).
+6. **Fig 6 — Individual Wheel Thrusts & Saturation Limits:** $F_L(t), F_R(t)$ [N], saturation bounds $F_{\min}, F_{\max}$, and dotted total thrust command $T_{\text{cmd}}(t)$ [N].
+7. **Fig 7 — Kinetic Energy Breakdown:** translational, rotational, and total kinetic energy [J] vs. time.
+
+In legacy command-schedule mode (no `SplinePath2D`/`GuidanceController`), Figures 1, 2, 5, 6, and 7 are generated automatically.
 
 ### 2. Run the Full Unit Test Suite
 

@@ -11,9 +11,11 @@ classdef Simulator < handle
     %        (T_ref, theta_ref) schedule -> ThrustThetaController -> ControlAllocator
     %        -> InWheelRobot2D
     %
-    % Logs pose, velocities, commands, cross-track error, arc-length progress,
-    % look-ahead targets, curvature, wrenches, wheel thrusts, and kinetic energy.
-    % Generates diagnostic plots gated behind config.terminal.plot.
+    % Logs pose, velocities, commands, course angle (chi), sideslip angle (beta),
+    % path tangent angle (theta_p), cross-track error (e_y), heading error (e_psi),
+    % arc-length progress, look-ahead targets, signed curvature (kappa), wrenches,
+    % wheel thrusts, and kinetic energy. Generates dedicated standalone diagnostic
+    % figures gated behind config.terminal.plot.
     %
     % References:
     %   Fossen, T. I. (2021). Handbook of Marine Craft Hydrodynamics and
@@ -106,6 +108,9 @@ classdef Simulator < handle
                 'theta_ref', zeros(nSteps, 1), ...
                 'T_cmd', zeros(nSteps, 1), ...
                 'theta_cmd', zeros(nSteps, 1), ...
+                'pathTangentAngle', zeros(nSteps, 1), ...
+                'courseAngle', zeros(nSteps, 1), ...
+                'sideslipAngle', zeros(nSteps, 1), ...
                 'headingError', zeros(nSteps, 1), ...
                 'crossTrackError', zeros(nSteps, 1), ...
                 'arcLength', zeros(nSteps, 1), ...
@@ -159,12 +164,24 @@ classdef Simulator < handle
                 x = obj.robot.state;
                 energy = obj.robot.computeKineticEnergy();
 
+                % Sideslip angle beta [rad] and inertial course angle chi [rad]
+                psi = x(3);
+                u = x(4);
+                v = x(5);
+                if hypot(u, v) < 1e-3
+                    beta = 0.0;
+                else
+                    beta = atan2(v, u);
+                end
+                chi = ThrustThetaController.wrapAngleToPi(psi + beta);
+
                 % High-level command source
                 if obj.useGuidance
                     [guidCmd, goalNow, gDiag] = obj.guidance.compute(x, obj.path);
                     TCmd = guidCmd(1);
                     thetaCmd = guidCmd(2);
 
+                    obj.history.pathTangentAngle(stepIdx) = gDiag.theta_p;
                     obj.history.crossTrackError(stepIdx) = gDiag.e_y;
                     obj.history.arcLength(stepIdx) = gDiag.s_closest;
                     obj.history.curvature(stepIdx) = gDiag.kappa;
@@ -195,6 +212,8 @@ classdef Simulator < handle
                 obj.history.theta_ref(stepIdx) = thetaCmd;
                 obj.history.T_cmd(stepIdx) = TCmd;
                 obj.history.theta_cmd(stepIdx) = thetaCmd;
+                obj.history.courseAngle(stepIdx) = chi;
+                obj.history.sideslipAngle(stepIdx) = beta;
                 obj.history.headingError(stepIdx) = ctrlDiag.e_psi;
                 obj.history.wrenchCmd(:, stepIdx) = wrenchCmd;
                 obj.history.wrenchActual(:, stepIdx) = wrenchActual;
@@ -225,10 +244,11 @@ classdef Simulator < handle
                 xf = obj.history.state(:, end);
                 if obj.useGuidance
                     ey = obj.history.crossTrackError;
-                    fprintf('[Simulator] Complete: goal=%d at t=%.2f s, pose=[%.2f m, %.2f m, %.2f deg], max|e_y|=%.3f m, rms(e_y)=%.3f m, sat=%d/%d\n', ...
+                    fprintf('[Simulator] Complete: goal=%d at t=%.2f s, pose=[%.2f m, %.2f m, %.2f deg], max|e_y|=%.3f m, rms(e_y)=%.3f m, max|beta|=%.2f deg, sat=%d/%d\n', ...
                         reachedGoal, obj.history.t(end), xf(1), xf(2), ...
                         rad2deg(ThrustThetaController.wrapAngleToPi(xf(3))), ...
                         max(abs(ey)), sqrt(mean(ey.^2)), ...
+                        rad2deg(max(abs(obj.history.sideslipAngle))), ...
                         nnz(obj.history.isSaturated), recordedSteps);
                 else
                     fprintf('[Simulator] Complete: pose=[%.2f m, %.2f m, %.2f deg], sat steps=%d/%d, final KE=%.2f J\n', ...
@@ -239,11 +259,7 @@ classdef Simulator < handle
 
             if isfield(obj.config, 'terminal') && isstruct(obj.config.terminal) && ...
                     isfield(obj.config.terminal, 'plot') && obj.config.terminal.plot
-                if obj.useGuidance
-                    obj.plotGuidanceResults();
-                else
-                    obj.plotResults();
-                end
+                obj.plotDiagnosticFigures();
             end
         end
 
@@ -270,220 +286,234 @@ classdef Simulator < handle
             end
         end
 
-        function plotGuidanceResults(obj)
-            % plotGuidanceResults Generates path-following diagnostic plots.
-            t = obj.history.t;
+        function plotDiagnosticFigures(obj)
+            % plotDiagnosticFigures Generates 7 dedicated standalone figures.
+            obj.plotFigure1TrajectoryAndVectors();
+            obj.plotFigure2AngleTracking();
+            if obj.useGuidance
+                obj.plotFigure3SideslipAndCurvature();
+                obj.plotFigure4TrackingErrors();
+            end
+            obj.plotFigure5BodyVelocities();
+            obj.plotFigure6WheelThrusts();
+            obj.plotFigure7KineticEnergy();
+        end
+
+        function plotFigure1TrajectoryAndVectors(obj)
+            % Figure 1: 2D XY path following with heading (psi) & course (chi) arrows.
+            Simulator.createFigure('Fig 1: 2D XY Path Following & Orientation Vectors', 1);
+            hold on;
+
             s = obj.history.state;
             x = s(1, :);
             y = s(2, :);
-            psiWrapped = ThrustThetaController.wrapAngleToPi(s(3, :));
-            thetaCmdWrapped = ThrustThetaController.wrapAngleToPi(obj.history.theta_cmd');
-            ey = obj.history.crossTrackError;
-            u = s(4, :);
-            v = s(5, :);
-            r = s(6, :);
-            F = obj.history.wheelThrusts;
-            samples = obj.path.getSampledPath();
-            wps = obj.path.waypoints;
+            psi = s(3, :);
+            chi = obj.history.courseAngle.';
+            speed = hypot(s(4, :), s(5, :));
 
-            figure('Name', '2D Differential-Drive Spline Path Following', ...
-                'Color', 'w', 'Position', [80, 80, 1380, 780]);
-            tiledlayout(2, 3, 'TileSpacing', 'compact', 'Padding', 'compact');
+            if obj.useGuidance
+                samples = obj.path.getSampledPath();
+                wps = obj.path.waypoints;
+                plot(samples.points(1, :), samples.points(2, :), 'k--', ...
+                    'LineWidth', 1.4, 'DisplayName', 'Spline Path');
+                plot(wps(:, 1), wps(:, 2), 'ko', 'MarkerSize', 6, ...
+                    'MarkerFaceColor', [0.95, 0.80, 0.20], 'DisplayName', 'Waypoints');
 
-            % 1. 2D XY Path, Waypoints, Trajectory & Heading Arrows
-            nexttile;
-            plot(samples.points(1, :), samples.points(2, :), 'k--', ...
-                'LineWidth', 1.4, 'DisplayName', 'Spline Path');
-            hold on;
-            plot(wps(:, 1), wps(:, 2), 'ko', 'MarkerSize', 6, ...
-                'MarkerFaceColor', [0.95, 0.80, 0.20], 'DisplayName', 'Waypoints');
+                phi = linspace(0.0, 2.0 * pi, 80);
+                rGoal = obj.guidance.r_goal;
+                plot(wps(end, 1) + rGoal * cos(phi), wps(end, 2) + rGoal * sin(phi), ...
+                    'r:', 'LineWidth', 1.3, 'DisplayName', 'Goal Zone');
+            end
+
             plot(x, y, 'b-', 'LineWidth', 1.8, 'DisplayName', 'Robot Trajectory');
-            arrowStep = max(1, floor(numel(t) / 18));
-            idx = 1:arrowStep:numel(t);
-            quiver(x(idx), y(idx), cos(s(3, idx)), sin(s(3, idx)), 0.35, ...
-                'Color', [0.85, 0.33, 0.10], 'LineWidth', 1.1, 'DisplayName', 'Heading');
-            % Goal tolerance circle
-            phi = linspace(0.0, 2.0 * pi, 60);
-            rGoal = obj.guidance.r_goal;
-            plot(wps(end, 1) + rGoal * cos(phi), wps(end, 2) + rGoal * sin(phi), ...
-                'r:', 'LineWidth', 1.2, 'DisplayName', 'Goal Zone');
+
+            % Fixed-length non-overlapping orientation quiver arrows
+            arrowScale = 0.45;
+            nPts = numel(x);
+            arrowStep = max(1, ceil(nPts / 14));
+            idx = 1:arrowStep:nPts;
+            quiver(x(idx), y(idx), arrowScale * cos(psi(idx)), arrowScale * sin(psi(idx)), 0, ...
+                'Color', [0.85, 0.33, 0.10], 'LineWidth', 1.3, 'MaxHeadSize', 0.45, ...
+                'DisplayName', 'Heading \psi');
+
+            movingIdx = idx(speed(idx) >= 1e-3);
+            if ~isempty(movingIdx)
+                quiver(x(movingIdx), y(movingIdx), ...
+                    arrowScale * cos(chi(movingIdx)), arrowScale * sin(chi(movingIdx)), 0, ...
+                    'Color', [0.00, 0.68, 0.85], 'LineWidth', 1.2, 'MaxHeadSize', 0.45, ...
+                    'DisplayName', 'Course \chi');
+            end
+
             plot(x(1), y(1), 'go', 'MarkerSize', 8, 'MarkerFaceColor', 'g', 'DisplayName', 'Start');
             plot(x(end), y(end), 'rs', 'MarkerSize', 8, 'MarkerFaceColor', 'r', 'DisplayName', 'End');
+
             grid on;
             axis equal;
             xlabel('X [m]');
             ylabel('Y [m]');
-            title('2D XY Path Following & Heading');
-            legend('Location', 'best');
-
-            % 2. Cross-Track Error e_y(t)
-            nexttile;
-            plot(t, ey, 'b-', 'LineWidth', 1.6, 'DisplayName', 'e_y(t)');
-            hold on;
-            yline(0.0, 'k--', 'LineWidth', 1.0, 'HandleVisibility', 'off');
-            grid on;
-            xlabel('Time [s]');
-            ylabel('Cross-Track Error [m]');
-            title(sprintf('Cross-Track Error (max=%.2f m, rms=%.2f m)', ...
-                max(abs(ey)), sqrt(mean(ey.^2))));
-            legend('Location', 'best');
-
-            % 3. Heading Tracking: theta_cmd vs psi
-            nexttile;
-            plot(t, rad2deg(psiWrapped), 'b-', 'LineWidth', 1.6, 'DisplayName', '\psi(t)');
-            hold on;
-            plot(t, rad2deg(thetaCmdWrapped), 'r--', 'LineWidth', 1.4, 'DisplayName', '\theta_{cmd}(t)');
-            grid on;
-            ylim([-195, 195]);
-            xlabel('Time [s]');
-            ylabel('Angle [deg]');
-            title('Heading Tracking (Wrapped)');
-            legend('Location', 'best');
-
-            % 4. Wheel Thrusts F_L, F_R vs Saturation Limits
-            nexttile;
-            plot(t, F(1, :), 'LineWidth', 1.6, 'DisplayName', 'F_L');
-            hold on;
-            plot(t, F(2, :), 'LineWidth', 1.6, 'DisplayName', 'F_R');
-            yline(obj.allocator.F_max, '--k', 'F_{max}', 'LineWidth', 1.1, 'HandleVisibility', 'off');
-            yline(obj.allocator.F_min, '--k', 'F_{min}', 'LineWidth', 1.1, 'HandleVisibility', 'off');
-            grid on;
-            xlabel('Time [s]');
-            ylabel('Wheel Thrust [N]');
-            title('In-Wheel Motor Thrusts vs. Limits');
-            legend('Location', 'best');
-
-            % 5. Arc-Length Progress & Guidance Thrust Command
-            nexttile;
-            yyaxis left;
-            plot(t, obj.history.arcLength, 'b-', 'LineWidth', 1.6, 'DisplayName', 's(t)');
-            yline(obj.path.totalLength, 'b:', 's_{total}', 'HandleVisibility', 'off');
-            ylabel('Arc Length [m]');
-            yyaxis right;
-            plot(t, obj.history.T_cmd, 'r-', 'LineWidth', 1.4, 'DisplayName', 'T_{cmd}(t)');
-            ylabel('Thrust Command [N]');
-            grid on;
-            xlabel('Time [s]');
-            title('Path Progress & Thrust Command');
-            legend('Location', 'best');
-
-            % 6. Body Velocities (u, v, r)
-            nexttile;
-            yyaxis left;
-            plot(t, u, 'b-', 'LineWidth', 1.6, 'DisplayName', 'u (surge)');
-            hold on;
-            plot(t, v, 'c--', 'LineWidth', 1.4, 'DisplayName', 'v (sway)');
-            ylabel('Linear Velocity [m/s]');
-            yyaxis right;
-            plot(t, r, 'm-', 'LineWidth', 1.4, 'DisplayName', 'r (yaw rate)');
-            ylabel('Angular Rate [rad/s]');
-            grid on;
-            xlabel('Time [s]');
-            title('Body-Frame Velocities');
+            title('2D XY Path Following & Orientation Vectors (\psi vs. \chi)');
             legend('Location', 'best');
         end
 
-        function plotResults(obj)
-            % plotResults Generates legacy command-schedule diagnostic plots.
+        function plotFigure2AngleTracking(obj)
+            % Figure 2: Path tangent, LOS command, heading, and course vs. time.
+            Simulator.createFigure('Fig 2: Angle Tracking', 2);
+            hold on;
+
             t = obj.history.t;
-            s = obj.history.state;
-            x = s(1, :);
-            y = s(2, :);
-            psiWrapped = ThrustThetaController.wrapAngleToPi(s(3, :));
-            thetaRefWrapped = ThrustThetaController.wrapAngleToPi(obj.history.theta_ref');
-            u = s(4, :);
-            v = s(5, :);
-            r = s(6, :);
-            F = obj.history.wheelThrusts;
+            psiU = unwrap(ThrustThetaController.wrapAngleToPi(obj.history.state(3, :).'));
+            thetaCmdU = Simulator.unwrapAligned(obj.history.theta_cmd, psiU(1));
+            chiU = Simulator.unwrapAligned(obj.history.courseAngle, psiU(1));
 
-            figure('Name', '2D Differential-Drive Robot Simulation', ...
-                'Color', 'w', 'Position', [100, 100, 1320, 760]);
-            tiledlayout(2, 3, 'TileSpacing', 'compact', 'Padding', 'compact');
+            if obj.useGuidance
+                thetaPU = Simulator.unwrapAligned(obj.history.pathTangentAngle, psiU(1));
+                plot(t, rad2deg(thetaPU), 'k:', 'LineWidth', 1.6, 'DisplayName', '\theta_p (path tangent)');
+            end
+            plot(t, rad2deg(thetaCmdU), 'r--', 'LineWidth', 1.5, 'DisplayName', '\theta_{cmd} (LOS)');
+            plot(t, rad2deg(psiU), 'b-', 'LineWidth', 1.7, 'DisplayName', '\psi (heading)');
+            plot(t, rad2deg(chiU), '-', 'Color', [0.00, 0.68, 0.85], ...
+                'LineWidth', 1.4, 'DisplayName', '\chi (course)');
 
-            % 1. 2D XY Trajectory with heading arrows
-            nexttile;
-            plot(x, y, 'b-', 'LineWidth', 1.8, 'DisplayName', 'Path');
-            hold on;
-            arrowStep = max(1, floor(numel(t) / 18));
-            idx = 1:arrowStep:numel(t);
-            quiver(x(idx), y(idx), cos(s(3, idx)), sin(s(3, idx)), 0.35, ...
-                'Color', [0.85, 0.33, 0.10], 'LineWidth', 1.2, 'DisplayName', 'Heading');
-            plot(x(1), y(1), 'go', 'MarkerSize', 8, 'MarkerFaceColor', 'g', 'DisplayName', 'Start');
-            plot(x(end), y(end), 'rs', 'MarkerSize', 8, 'MarkerFaceColor', 'r', 'DisplayName', 'End');
             grid on;
-            axis equal;
-            xlabel('X [m]');
-            ylabel('Y [m]');
-            title('2D XY Trajectory & Heading');
-            legend('Location', 'best');
-
-            % 2. Heading psi(t) vs Reference theta_ref(t)
-            nexttile;
-            plot(t, rad2deg(psiWrapped), 'b-', 'LineWidth', 1.6, 'DisplayName', '\psi(t)');
-            hold on;
-            stairs(t, rad2deg(thetaRefWrapped), 'r--', 'LineWidth', 1.4, 'DisplayName', '\theta_{ref}');
-            grid on;
-            ylim([-195, 195]);
             xlabel('Time [s]');
             ylabel('Angle [deg]');
-            title('Heading vs. Reference (Wrapped)');
+            title('Angle Tracking: Path Tangent, LOS Command, Heading & Course');
             legend('Location', 'best');
+        end
 
-            % 3. Individual Wheel Thrusts F_L, F_R vs Saturation Limits
-            nexttile;
-            plot(t, F(1, :), 'LineWidth', 1.6, 'DisplayName', 'F_L');
-            hold on;
-            plot(t, F(2, :), 'LineWidth', 1.6, 'DisplayName', 'F_R');
-            yline(obj.allocator.F_max, '--k', 'F_{max}', 'LineWidth', 1.1, 'HandleVisibility', 'off');
-            yline(obj.allocator.F_min, '--k', 'F_{min}', 'LineWidth', 1.1, 'HandleVisibility', 'off');
+        function plotFigure3SideslipAndCurvature(obj)
+            % Figure 3: Sideslip angle beta(t) vs. signed path curvature kappa(t).
+            Simulator.createFigure('Fig 3: Sideslip Angle & Curvature Coupling', 3);
+
+            t = obj.history.t;
+            betaDeg = rad2deg(obj.history.sideslipAngle);
+            kappa = obj.history.curvature;
+
+            yyaxis left;
+            plot(t, betaDeg, 'b-', 'LineWidth', 1.7, 'DisplayName', '\beta (sideslip)');
+            yline(0.0, 'b:', 'LineWidth', 0.9, 'HandleVisibility', 'off');
+            ylabel('Sideslip Angle \beta [deg]');
+
+            yyaxis right;
+            plot(t, kappa, 'Color', [0.85, 0.33, 0.10], 'LineStyle', '-', ...
+                'LineWidth', 1.6, 'DisplayName', '\kappa (curvature)');
+            yline(0.0, '--', 'Color', [0.85, 0.33, 0.10], 'LineWidth', 0.9, 'HandleVisibility', 'off');
+            ylabel('Signed Curvature \kappa [1/m]');
+
             grid on;
             xlabel('Time [s]');
-            ylabel('Wheel Thrust [N]');
-            title('In-Wheel Motor Thrusts');
+            title(sprintf('Sideslip Angle & Path Curvature Coupling (max|\\beta|=%.2f deg, max|\\kappa|=%.2f 1/m)', ...
+                max(abs(betaDeg)), max(abs(kappa))));
             legend('Location', 'best');
+        end
 
-            % 4. Body Velocities (u, v, r)
-            nexttile;
+        function plotFigure4TrackingErrors(obj)
+            % Figure 4: Cross-track error e_y(t) and heading error e_psi(t).
+            Simulator.createFigure('Fig 4: Cross-Track & Heading Errors', 4);
+
+            t = obj.history.t;
+            ey = obj.history.crossTrackError;
+            ePsiDeg = rad2deg(ThrustThetaController.wrapAngleToPi(obj.history.headingError));
+
             yyaxis left;
-            plot(t, u, 'b-', 'LineWidth', 1.6, 'DisplayName', 'u (surge)');
+            plot(t, ey, 'b-', 'LineWidth', 1.7, 'DisplayName', 'e_y (cross-track)');
+            yline(0.0, 'k--', 'LineWidth', 1.0, 'HandleVisibility', 'off');
+            ylabel('Cross-Track Error e_y [m]');
+
+            yyaxis right;
+            plot(t, ePsiDeg, 'r-', 'LineWidth', 1.4, 'DisplayName', 'e_\psi (heading)');
+            ylabel('Heading Error e_\psi [deg]');
+
+            grid on;
+            xlabel('Time [s]');
+            title(sprintf('Cross-Track & Heading Errors (max|e_y|=%.2f m, rms(e_y)=%.2f m)', ...
+                max(abs(ey)), sqrt(mean(ey.^2))));
+            legend('Location', 'best');
+        end
+
+        function plotFigure5BodyVelocities(obj)
+            % Figure 5: Body-frame surge (u), sway (v), and yaw rate (r).
+            Simulator.createFigure('Fig 5: Body-Frame Velocities', 5);
+
+            t = obj.history.t;
+            s = obj.history.state;
+
+            yyaxis left;
+            plot(t, s(4, :), 'b-', 'LineWidth', 1.7, 'DisplayName', 'u (surge)');
             hold on;
-            plot(t, v, 'c--', 'LineWidth', 1.4, 'DisplayName', 'v (sway)');
+            plot(t, s(5, :), 'Color', [0.00, 0.68, 0.85], 'LineStyle', '--', ...
+                'LineWidth', 1.5, 'DisplayName', 'v (sway)');
             ylabel('Linear Velocity [m/s]');
+
             yyaxis right;
-            plot(t, r, 'm-', 'LineWidth', 1.4, 'DisplayName', 'r (yaw rate)');
+            plot(t, s(6, :), 'm-', 'LineWidth', 1.5, 'DisplayName', 'r (yaw rate)');
             ylabel('Angular Rate [rad/s]');
+
             grid on;
             xlabel('Time [s]');
-            title('Body-Frame Velocities');
+            title('Body-Frame Velocities (u, v, r)');
             legend('Location', 'best');
+        end
 
-            % 5. Commanded vs Actual Wrench (F_x and tau_z)
-            nexttile;
-            yyaxis left;
-            plot(t, obj.history.wrenchCmd(1, :), 'b--', 'LineWidth', 1.2, 'DisplayName', 'F_{x,cmd}');
+        function plotFigure6WheelThrusts(obj)
+            % Figure 6: Individual wheel thrusts F_L, F_R vs. limits & T_cmd.
+            Simulator.createFigure('Fig 6: Wheel Thrusts & Saturation Limits', 6);
             hold on;
-            plot(t, obj.history.wrenchActual(1, :), 'b-', 'LineWidth', 1.6, 'DisplayName', 'F_{x,act}');
-            ylabel('Force [N]');
-            yyaxis right;
-            plot(t, obj.history.wrenchCmd(2, :), 'r--', 'LineWidth', 1.2, 'DisplayName', '\tau_{z,cmd}');
-            plot(t, obj.history.wrenchActual(2, :), 'r-', 'LineWidth', 1.6, 'DisplayName', '\tau_{z,act}');
-            ylabel('Torque [N\cdotm]');
+
+            t = obj.history.t;
+            F = obj.history.wheelThrusts;
+
+            plot(t, F(1, :), 'b-', 'LineWidth', 1.6, 'DisplayName', 'F_L (left wheel)');
+            plot(t, F(2, :), 'Color', [0.85, 0.33, 0.10], 'LineStyle', '-', ...
+                'LineWidth', 1.6, 'DisplayName', 'F_R (right wheel)');
+            plot(t, obj.history.T_cmd, 'k:', 'LineWidth', 1.5, 'DisplayName', 'T_{cmd} (total desired)');
+            yline(obj.allocator.F_max, 'k--', 'F_{max}', 'LineWidth', 1.1, ...
+                'LabelHorizontalAlignment', 'left', 'DisplayName', 'Saturation limits');
+            yline(obj.allocator.F_min, 'k--', 'F_{min}', 'LineWidth', 1.1, ...
+                'LabelHorizontalAlignment', 'left', 'HandleVisibility', 'off');
+
             grid on;
             xlabel('Time [s]');
-            title('Desired vs. Actual Wrench');
+            ylabel('Thrust [N]');
+            title('Individual Wheel Thrusts vs. Saturation Limits');
             legend('Location', 'best');
+        end
 
-            % 6. Kinetic Energy History
-            nexttile;
-            plot(t, obj.history.kineticEnergyTotal, 'k-', 'LineWidth', 1.8, 'DisplayName', 'Total K');
+        function plotFigure7KineticEnergy(obj)
+            % Figure 7: Translational, rotational, and total kinetic energy.
+            Simulator.createFigure('Fig 7: Kinetic Energy Breakdown', 7);
             hold on;
-            plot(t, obj.history.kineticEnergyTrans, '--', 'LineWidth', 1.3, 'DisplayName', 'Translational');
-            plot(t, obj.history.kineticEnergyRot, ':', 'LineWidth', 1.5, 'DisplayName', 'Rotational');
+
+            t = obj.history.t;
+            plot(t, obj.history.kineticEnergyTotal, 'k-', 'LineWidth', 1.8, ...
+                'DisplayName', 'Total K');
+            plot(t, obj.history.kineticEnergyTrans, 'b--', 'LineWidth', 1.5, ...
+                'DisplayName', 'Translational K_{trans}');
+            plot(t, obj.history.kineticEnergyRot, 'r:', 'LineWidth', 1.7, ...
+                'DisplayName', 'Rotational K_{rot}');
+
             grid on;
             xlabel('Time [s]');
             ylabel('Kinetic Energy [J]');
-            title('Robot Kinetic Energy');
+            title('Robot Kinetic Energy Breakdown');
             legend('Location', 'best');
+        end
+    end
+
+    methods (Static, Access = private)
+        function fig = createFigure(figTitle, figIdx)
+            % createFigure Creates a consistently styled standalone figure window.
+            offset = 30 * (figIdx - 1);
+            fig = figure('Name', figTitle, 'Color', 'w', ...
+                'Position', [80 + offset, 120 - min(offset, 80), 860, 520]);
+        end
+
+        function unwrapped = unwrapAligned(angles, refStart)
+            % unwrapAligned Wraps, unwraps, and shifts angles [rad] to align with refStart.
+            wrapped = ThrustThetaController.wrapAngleToPi(angles(:));
+            unwrapped = unwrap(wrapped);
+            shift = 2.0 * pi * round((refStart - unwrapped(1)) / (2.0 * pi));
+            unwrapped = unwrapped + shift;
         end
     end
 end

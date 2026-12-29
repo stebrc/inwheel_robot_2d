@@ -146,6 +146,19 @@ classdef GuidanceTest < matlab.unittest.TestCase
             testCase.verifyLessThanOrEqual(max(hist.wheelThrusts, [], 'all'), config.robot.F_max + 1e-12);
             testCase.verifyTrue(all(isfinite(hist.crossTrackError)));
             testCase.verifyTrue(all(isfinite(hist.T_cmd)));
+
+            % Verify derived angle telemetry logged for visualization
+            nPts = numel(hist.t);
+            testCase.verifySize(hist.courseAngle, [nPts, 1]);
+            testCase.verifySize(hist.sideslipAngle, [nPts, 1]);
+            testCase.verifySize(hist.pathTangentAngle, [nPts, 1]);
+            testCase.verifyTrue(all(isfinite(hist.courseAngle)));
+            testCase.verifyTrue(all(isfinite(hist.sideslipAngle)));
+            testCase.verifyTrue(all(isfinite(hist.pathTangentAngle)));
+
+            expectedChi = ThrustThetaController.wrapAngleToPi( ...
+                hist.state(3, :).' + hist.sideslipAngle);
+            testCase.verifyEqual(hist.courseAngle, expectedChi, 'AbsTol', 1e-12);
         end
     end
 end
