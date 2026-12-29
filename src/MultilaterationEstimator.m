@@ -57,7 +57,6 @@ classdef MultilaterationEstimator < handle
             %                         step_tolerance, damping, min_rcond,
             %                         sigma_floor.
             arguments
-                obj
                 config (1,1) struct = struct()
             end
 
