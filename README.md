@@ -288,4 +288,3 @@ Analytical pre-flight simulation with identical not-a-knot cubic spline, LOS gui
 - **`GuidanceTest`:** LOS bearing alignment on/off path, zero cross-track error on-path, exact curvature slowdown formula, thrust taper inside `r_goal` down to `0 N` at goal, optional cross-track scaling, error handling (`MissingConfig`, `InvalidLookahead`, `InvalidValue`, `InvalidGuidanceConfig`), and full end-to-end guided simulation.
 - **`AllocatorTest`, `ControllerTest`, `Robot2DTest`:** mixer round-trip & saturation, angle wrapping & anti-windup, equal/opposite wheel thrust invariants, kinetic energy conservation/dissipation, and legacy schedule simulation.
 
-*(MATLAB/Octave is not installed in the local authoring environment; run the `runtests(...)` command above in MATLAB Online to confirm all test cases pass on target hardware.)*
