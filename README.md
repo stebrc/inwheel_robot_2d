@@ -3,6 +3,8 @@
 ## Overview
 This project models, guides, allocates, controls, and simulates a **2D planar differential-drive robot with in-wheel motors**. Discrete 2D waypoints are interpolated into a smooth $C^2$ arc-length-parameterized cubic spline (`SplinePath2D`). A look-ahead / Line-of-Sight (LOS) guidance controller (`GuidanceController`) computes thrust magnitude $T_{\text{cmd}}$ [N] and desired heading $\theta_{\text{cmd}}$ [rad] commands, which feed a wrapped-angle PID controller with anti-windup (`ThrustThetaController`), a differential-drive control allocator (`ControlAllocator`), and 4th-order Runge-Kutta (RK4) rigid-body dynamics (`InWheelRobot2D`).
 
+The closed loop also includes a noisy strapdown 2D IMU sensor model (`IMUSensor2D`) and a 6-state dead-reckoning Extended Kalman Filter (`KalmanFilter2D`). The EKF is driven exclusively by noisy body-frame IMU measurements and has **no external position, GPS, or wheel-odometry update**, so its estimate naturally drifts. `GuidanceController` and `ThrustThetaController` consume the estimated state $\hat{\mathbf{x}}$ when `config.ekf.enabled = true` (or the true state $\mathbf{x}_{\mathrm{true}}$ when disabled for nominal comparison), closing the loop on the estimate and revealing estimation-induced path degradation.
+
 The codebase follows MATLAB R2023b+ OOP engineering standards: strict `arguments` validation, explicit valid defaults on all constrained `classdef` properties, custom error identifiers, SI physical units, decoupled configuration, optional diagnostic plots, and `matlab.unittest.TestCase` verification—using **only base MATLAB** (no Curve Fitting, Mapping, or Optimization Toolboxes required).
 
 ---
@@ -136,6 +138,57 @@ $$
 
 Actual post-saturation wrench is recovered via $\mathbf{B} = \begin{bmatrix} 1 & 1 \\ -L/2 & L/2 \end{bmatrix}$, satisfying $\mathbf{B}\mathbf{B}^{-1} = \mathbf{I}_2$.
 
+### Noisy 2D IMU Sensor Model (`IMUSensor2D`)
+The IMU samples the true body-frame specific force and yaw rate from the plant state derivative $\dot{\mathbf{x}}_{\mathrm{true}} = [\dot{x}, \dot{y}, \dot{\psi}, \dot{u}, \dot{v}, \dot{r}]^\top$ (Groves, 2013; Farrell, 2008):
+
+$$
+a_{x,\mathrm{true}} = \dot{u} - v r, \qquad a_{y,\mathrm{true}} = \dot{v} + u r, \qquad \omega_{z,\mathrm{true}} = r
+$$
+
+The measured signals add independent zero-mean Gaussian white noise and optional constant biases:
+
+$$
+\tilde{\mathbf{a}} = \begin{bmatrix} a_{x,\mathrm{true}} \\ a_{y,\mathrm{true}} \end{bmatrix} + \mathbf{b}_a + \mathbf{n}_a, \qquad \tilde{\omega}_z = \omega_{z,\mathrm{true}} + b_g + n_g
+$$
+
+where $\mathbf{n}_a \sim \mathcal{N}(\mathbf{0}, \sigma_a^2 \mathbf{I}_2)$ [$\mathrm{m/s^2}$] and $n_g \sim \mathcal{N}(0, \sigma_g^2)$ [$\mathrm{rad/s}$]. Noise is drawn from a private, explicitly seeded Mersenne Twister stream (`config.imu.seed`), so runs are reproducible without modifying the global MATLAB RNG state.
+
+### Dead-Reckoning Extended Kalman Filter (`KalmanFilter2D`)
+The EKF estimates the 6-state vector $\hat{\mathbf{x}} = [\hat{x}, \hat{y}, \hat{\psi}, \hat{u}, \hat{v}, \hat{r}]^\top$ and its covariance $\mathbf{P} \in \mathbb{R}^{6 \times 6}$ using only the noisy IMU measurements $[\tilde{a}_x, \tilde{a}_y, \tilde{\omega}_z]^\top$ as strapdown inputs. The discrete-time prediction with time step $\Delta t$ is:
+
+$$
+\hat{\mathbf{x}}_{k+1} = \hat{\mathbf{x}}_k + \Delta t \begin{bmatrix} \hat{u}\cos\hat{\psi} - \hat{v}\sin\hat{\psi} \\ \hat{u}\sin\hat{\psi} + \hat{v}\cos\hat{\psi} \\ \tilde{\omega}_z \\ \tilde{a}_x + \hat{v}\tilde{\omega}_z \\ \tilde{a}_y - \hat{u}\tilde{\omega}_z \\ 0 \end{bmatrix}
+$$
+
+The estimated heading is wrapped to $[-\pi, \pi]$ via $\mathrm{atan2}(\sin\hat{\psi}, \cos\hat{\psi})$ (equivalent to `wrapToPi` without the Mapping Toolbox). The analytical state-transition Jacobian is $\mathbf{F} = \mathbf{I}_6 + \Delta t\,\mathbf{A}$, with
+
+$$
+\mathbf{A} = \begin{bmatrix}
+0 & 0 & -(\hat{u}\sin\hat{\psi} + \hat{v}\cos\hat{\psi}) & \cos\hat{\psi} & -\sin\hat{\psi} & 0 \\
+0 & 0 & \hat{u}\cos\hat{\psi} - \hat{v}\sin\hat{\psi} & \sin\hat{\psi} & \cos\hat{\psi} & 0 \\
+0 & 0 & 0 & 0 & 0 & 0 \\
+0 & 0 & 0 & 0 & \tilde{\omega}_z & 0 \\
+0 & 0 & 0 & -\tilde{\omega}_z & 0 & 0 \\
+0 & 0 & 0 & 0 & 0 & 0
+\end{bmatrix}
+$$
+
+Covariance prediction is
+
+$$
+\mathbf{P}_{k+1} = \mathbf{F}\mathbf{P}_k\mathbf{F}^\top + \mathbf{Q}
+$$
+
+where $\mathbf{Q}$ may be supplied as a $6 \times 6$ state process covariance or as a $3 \times 3$ IMU-input covariance mapped through an explicit matrix $\mathbf{G}$: $\mathbf{P}_{k+1} = \mathbf{F}\mathbf{P}_k\mathbf{F}^\top + \mathbf{G}\mathbf{Q}_{\mathrm{imu}}\mathbf{G}^\top$. An optional scalar gyro update on the yaw-rate state $r$ uses $\mathbf{H} = [0, 0, 0, 0, 0, 1]$ and the Joseph-form covariance update (Maybeck, 1979; Groves, 2013):
+
+$$
+\mathbf{P}^{+} = (\mathbf{I}_6 - \mathbf{K}\mathbf{H})\mathbf{P}^{-}(\mathbf{I}_6 - \mathbf{K}\mathbf{H})^\top + \mathbf{K} R_{\mathrm{gyro}} \mathbf{K}^\top
+$$
+
+which preserves symmetry and positive semi-definiteness numerically.
+
+**Divergence without external aiding:** because no position, GPS, or wheel-odometry measurement updates the EKF, accelerometer and gyro biases enter through double integration. Constant accelerometer bias produces position error growing quadratically in time, gyro bias produces heading error growing linearly and lateral position error growing quadratically, and white noise produces a random-walk drift whose variance grows with time. The covariance trace $\mathrm{tr}(\mathbf{P})$ grows monotonically under prediction, yet bias-induced errors are not observable from IMU data alone. Feeding $\hat{\mathbf{x}}$ back to the guidance and control laws makes the robot steer according to its drifting belief: it follows the estimated trajectory while the true plant diverges from the spline. Setting `config.ekf.enabled = false` restores nominal ground-truth feedback for comparison.
+
 ### Kinetic Energy & Physical Invariants
 
 $$
@@ -154,6 +207,9 @@ $$
 - de Boor, C. (2001). *A Practical Guide to Splines* (rev. ed.). Springer.
 - Siegwart, R., Nourbakhsh, I. R., & Scaramuzza, D. (2011). *Introduction to Autonomous Mobile Robots* (2nd ed.). MIT Press.
 - Åström, K. J., & Murray, R. M. (2008). *Feedback Systems: An Introduction for Scientists and Engineers*. Princeton University Press.
+- Groves, P. D. (2013). *Principles of GNSS, Inertial, and Multisensor Integrated Navigation Systems* (2nd ed.). Artech House.
+- Maybeck, P. S. (1979). *Stochastic Models, Estimation, and Control, Vol. 1*. Academic Press.
+- Farrell, J. A. (2008). *Aided Navigation: GPS with High Rate Sensors*. McGraw-Hill.
 
 ---
 
@@ -162,15 +218,19 @@ $$
 ```mermaid
 flowchart LR
     WP["Waypoints<br/>[x_w, y_w] [m]"] --> PATH["SplinePath2D<br/>C² Arc-Length Spline"]
-    PATH -->|"p_closest, s*, e_y,<br/>p_la, kappa"| GUID["GuidanceController<br/>LOS + Curvature Scaling"]
+    PATH -->|"p_closest, s_star, e_y,<br/>p_la, kappa"| GUID["GuidanceController<br/>LOS + Curvature Scaling"]
     GUID -->|"[T_cmd; theta_cmd]"| CTRL["ThrustThetaController<br/>wrapAngleToPi + PID"]
     CTRL -->|"[Fx_cmd; tau_z_cmd]"| ALLOC["ControlAllocator<br/>Mixer + Saturation"]
     ALLOC -->|"[F_L; F_R]"| ROBOT["InWheelRobot2D<br/>RK4 Planar Dynamics"]
-    ROBOT -->|"state [x; y; psi; u; v; r]"| GUID
-    ROBOT -->|"state"| CTRL
-    GUID -.->|"e_y, s, p_la"| LOG["Simulator History<br/>& 2x3 Plots"]
+    ROBOT -->|"x_true"| IMU["IMUSensor2D<br/>Noisy Strapdown IMU"]
+    IMU -->|"a_meas, omega_z_meas"| EKF["KalmanFilter2D<br/>6-State Dead-Reckoning EKF"]
+    EKF -->|"x_hat (enabled) / x_true (disabled)"| GUID
+    EKF -->|"x_hat (enabled) / x_true (disabled)"| CTRL
+    GUID -.->|"e_y, s, p_la"| LOG["Simulator History<br/>& 10 Dedicated Figures"]
     ALLOC -.->|"invert([F_L; F_R])"| LOG
-    ROBOT -.->|"state & KE"| LOG
+    ROBOT -.->|"x_true & KE"| LOG
+    IMU -.->|"raw IMU"| LOG
+    EKF -.->|"x_hat, P"| LOG
 ```
 
 ```text
@@ -178,19 +238,23 @@ pid_test_project/
 ├── main.m                        # Root entry point (dynamic addpath, wiring, guided run)
 ├── README.md                     # Project documentation (this file)
 ├── mdl/
-│   └── init_robot_params.m       # Structured config: robot, control, path, guidance, sim, flags
+│   └── init_robot_params.m       # Config: robot, control, path, guidance, sim, imu, ekf, flags
 └── src/
     ├── SplinePath2D.m            # Two-pass C² arc-length cubic spline, projection & look-ahead
     ├── GuidanceController.m      # LOS / look-ahead guidance, curvature slowdown & goal taper
     ├── ThrustThetaController.m   # Wrapped-angle heading PID & speed PID with anti-windup
     ├── ControlAllocator.m        # Differential-drive mixer matrix, saturation & inverse
     ├── InWheelRobot2D.m          # 6-state planar rigid-body dynamics (RK4) & kinetic energy
-    ├── Simulator.m               # Orchestrator (guided & legacy schedule modes), logging & 7 figs
+    ├── IMUSensor2D.m             # Noisy body-frame accelerometer & gyro sensor model
+    ├── KalmanFilter2D.m          # 6-state IMU-only dead-reckoning EKF with Joseph update
+    ├── Simulator.m               # Orchestrator, closed-loop EKF feedback, logging & 10 figs
     ├── SplinePath2DTest.m        # Unit tests for interpolation, invariants, curvature & errors
     ├── GuidanceTest.m            # Unit tests for LOS, curvature scaling, goal stop & closed loop
     ├── AllocatorTest.m           # Unit tests for mixer round-trip & saturation clamping
     ├── ControllerTest.m          # Unit tests for angle wrapping, PID & anti-windup
-    └── Robot2DTest.m             # Unit tests for physical invariants & legacy simulation
+    ├── Robot2DTest.m             # Unit tests for physical invariants & legacy simulation
+    ├── IMUTest.m                 # Unit tests for exact accelerations, bias, seeding & errors
+    └── KalmanFilter2DTest.m      # Unit tests for EKF drift, PSD covariance & closed loop
 ```
 
 ---
@@ -236,8 +300,20 @@ Defined in `mdl/init_robot_params.m`:
 | `config.sim.times` | `1xN double` | `[0, 5, 10, 15]` | s | Legacy schedule switch timestamps |
 | `config.sim.T_ref` | `1xN double` | `[20, 20, 15, 0]` | N | Legacy schedule thrust sequence |
 | `config.sim.theta_ref` | `1xN double` | `[0, pi/2, -3*pi/4, -3*pi/4]` | rad | Legacy schedule heading sequence |
+| `config.imu.accel_noise_std` | `(1,1) double` | `0.15` | m/s² | Accelerometer white-noise standard deviation $\sigma_a$ |
+| `config.imu.gyro_noise_std` | `(1,1) double` | `0.01` | rad/s | Gyro white-noise standard deviation $\sigma_g$ |
+| `config.imu.accel_bias` | `(2,1) double` | `[0.02; -0.015]` | m/s² | Constant body-frame accelerometer bias $\mathbf{b}_a$ |
+| `config.imu.gyro_bias` | `(1,1) double` | `0.002` | rad/s | Constant gyro bias $b_g$ |
+| `config.imu.seed` | integer scalar | `42` | — | Deterministic RNG seed for noise stream |
+| `config.imu.debug` | `(1,1) logical` | `false` | — | Per-sample IMU logging |
+| `config.ekf.x0_hat` | `(6,1) double` | `config.robot.x0` | m, rad, m/s, rad/s | Initial EKF state estimate $\hat{\mathbf{x}}_0$ |
+| `config.ekf.P0` | `(6,6) double` | `diag([1e-4, 1e-4, 1e-5, 1e-4, 1e-4, 1e-5])` | mixed SI² | Positive-definite initial error covariance |
+| `config.ekf.Q` | `(6,6)` or `(3,3) double` | `diag([1e-9, 1e-9, 1e-8, 1e-6, 1e-6, 1e-4])` | mixed SI² | State process covariance or IMU-mapped input covariance |
+| `config.ekf.R_gyro` | `(1,1) double` | `1e-4` | (rad/s)² | Scalar gyro yaw-rate measurement variance; `NaN`/`Inf` disables update |
+| `config.ekf.enabled` | `(1,1) logical` | `true` | — | `true`: feedback `x_hat`; `false`: nominal `x_true` |
+| `config.ekf.debug` | `(1,1) logical` | `false` | — | Per-step EKF logging |
 | `config.debug` | `(1,1) logical` | `true` | — | High-level progress logging |
-| `config.terminal.plot` | `(1,1) logical` | `true` | — | Enables 7 dedicated post-simulation diagnostic figures |
+| `config.terminal.plot` | `(1,1) logical` | `true` | — | Enables 10 dedicated post-simulation diagnostic figures |
 
 ---
 
@@ -250,9 +326,9 @@ From MATLAB (R2023b+ or MATLAB Online) inside `pid_test_project/`:
 main
 ```
 
-Because `main.m` runs as a script starting with `close all; clear; clc;`, all objects and logged telemetry (`config`, `path`, `guidance`, `controller`, `allocator`, `robot`, `sim`, and `results`) remain in the base workspace after execution.
+Because `main.m` runs as a script starting with `close all; clear; clc;`, all objects and logged telemetry (`config`, `path`, `guidance`, `controller`, `allocator`, `robot`, `imu`, `ekf`, `sim`, and `results`) remain in the base workspace after execution.
 
-Builds the 7-waypoint S-curve spline (`~28.8 m` arc length), runs closed-loop LOS guidance through the PID controller, mixer, and RK4 robot plant, stops early upon entering `r_goal`, and opens **7 dedicated standalone diagnostic figures** (no subplot grids, gated behind `config.terminal.plot`):
+Builds the 7-waypoint S-curve spline (`~28.8 m` arc length), runs closed-loop LOS guidance through the PID controller, mixer, and RK4 robot plant with noisy-IMU dead-reckoning EKF state feedback, stops early upon entering `r_goal` (or runs to `t_end`), and opens **10 dedicated standalone diagnostic figures** (no subplot grids, gated behind `config.terminal.plot`):
 
 1. **Fig 1 — 2D XY Path Following & Orientation Vectors:** discrete waypoints, smooth spline curve, actual trajectory, goal zone circle, Start/End markers, and fixed-length heading ($\psi$, orange) and course ($\chi$, cyan) `quiver` arrows with `axis equal`.
 2. **Fig 2 — Angle Tracking:** consistently aligned/unwrapped path tangent $\theta_p(t)$, LOS command $\theta_{\text{cmd}}(t)$, robot heading $\psi(t)$, and course angle $\chi(t)$ [deg] vs. time.
@@ -261,14 +337,18 @@ Builds the 7-waypoint S-curve spline (`~28.8 m` arc length), runs closed-loop LO
 5. **Fig 5 — Body-Frame Velocities:** surge $u(t)$ and sway $v(t)$ [m/s] (left axis) with yaw rate $r(t)$ [rad/s] (right axis).
 6. **Fig 6 — Individual Wheel Thrusts & Saturation Limits:** $F_L(t), F_R(t)$ [N], saturation bounds $F_{\min}, F_{\max}$, and dotted total thrust command $T_{\text{cmd}}(t)$ [N].
 7. **Fig 7 — Kinetic Energy Breakdown:** translational, rotational, and total kinetic energy [J] vs. time.
+8. **Fig 8 — True vs. Estimated Trajectory & Path Degradation:** spline path, waypoints, goal zone, true robot trajectory $\mathbf{x}_{\mathrm{true}}(t)$, and EKF-believed trajectory $\hat{\mathbf{x}}(t)$ on equal axes; shows the true robot diverging from the spline while the estimator believes it is still tracking it.
+9. **Fig 9 — Estimation Errors & 3-Sigma Covariance Bounds:** position errors $x - \hat{x}$ and $y - \hat{y}$ [m], Euclidean position drift $\|\mathbf{p} - \hat{\mathbf{p}}\|$ [m], and $\pm 3\sqrt{\mathrm{diag}(\mathbf{P})}$ covariance envelopes.
+10. **Fig 10 — Heading Estimation & IMU Measurements:** true vs. estimated heading $\psi$ and $\hat{\psi}$ [deg] with raw gyro yaw-rate [rad/s] and accelerometer [m/s²] signals.
 
-In legacy command-schedule mode (no `SplinePath2D`/`GuidanceController`), Figures 1, 2, 5, 6, and 7 are generated automatically.
+In legacy command-schedule mode (no `SplinePath2D`/`GuidanceController`), Figures 1, 2, 5, 6, 7, and (when an EKF is configured) 8–10 are generated automatically.
 
 ### 2. Run the Full Unit Test Suite
 
 ```matlab
 addpath(genpath(pwd));
-results = runtests({'SplinePath2DTest', 'GuidanceTest', 'AllocatorTest', 'ControllerTest', 'Robot2DTest'});
+results = runtests({'SplinePath2DTest', 'GuidanceTest', 'AllocatorTest', ...
+    'ControllerTest', 'Robot2DTest', 'IMUTest', 'KalmanFilter2DTest'});
 disp(table(results));
 ```
 
@@ -276,15 +356,20 @@ disp(table(results));
 
 ## Validation & Expected Results
 
-### Guided S-Curve Path Following (Default Config)
+### Guided S-Curve Path Following (Nominal Config with `config.ekf.enabled = false`)
 Analytical pre-flight simulation with identical not-a-knot cubic spline, LOS guidance, PID, mixer, and RK4 equations (`dt = 0.005 s`, `c_v = 375.0 N·s/m`, `tau_v = 0.04 s`, `L_d = 1.5 m`, `T_nom = 16.0 N`, `k_kappa = 2.0 m`, `r_goal = 0.50 m`):
 - **Path geometry:** total arc length `~28.80 m`, peak curvature `|kappa| ≈ 0.48 1/m`, $C^2$ curvature continuity at interior waypoint knots (`max |Delta kappa| < 1e-6 1/m`), unit-speed error `max ||dp/ds| - 1| < 1e-4`.
 - **Goal arrival:** reached at `t ≈ 12.86 s` (`d_goal ≤ 0.50 m`), well before `t_end = 20.0 s`.
 - **Tracking accuracy & lateral grip:** `max |e_y| ≈ 0.20 m`, `RMS(e_y) ≈ 0.10 m`, `max |beta| ≈ 2.44 deg` (reduced from `~32.9 deg` at `c_v = 25.0 N·s/m`), `max |v| ≈ 0.11 m/s`.
 - **Actuator limits:** zero saturation steps (`0`), thrusts strictly inside `[-40, +40] N`.
 
+### Closed-Loop Dead-Reckoning Behavior (`config.ekf.enabled = true`, default)
+With the default noisy IMU and IMU-only EKF, no external position or odometry correction is applied. Accelerometer and gyro biases accumulate through strapdown integration, so the Euclidean position error $\|\mathbf{p} - \hat{\mathbf{p}}\|$ grows over time and `trace(P)` increases monotonically. Because guidance and heading control consume $\hat{\mathbf{x}}$, the robot steers relative to its drifting estimate: Figure 8 shows the true trajectory departing from the spline while the EKF trajectory remains on the believed path, Figure 9 shows estimation error versus $\pm 3\sigma$ covariance envelopes, and Figure 10 shows true/estimated heading with raw IMU signals. The simulation remains finite and bounded; it may terminate at `t_end` rather than early `r_goal` arrival because the estimated or true position no longer reaches the goal zone together.
+
 ### Unit Test Coverage
 - **`SplinePath2DTest`:** exact waypoint interpolation (`Nx2` and `2xN`), collinear straight-line invariants (`kappa = 0`, constant heading), CCW/CW circular arc curvature (`±1/R` within `5e-3`), closest-point projection & cross-track error sign, look-ahead clamping, and validation errors (`InsufficientWaypoints`, `DuplicateWaypoints`, `InvalidLookahead`).
-- **`GuidanceTest`:** LOS bearing alignment on/off path, zero cross-track error on-path, exact curvature slowdown formula, thrust taper inside `r_goal` down to `0 N` at goal, optional cross-track scaling, error handling (`MissingConfig`, `InvalidLookahead`, `InvalidValue`, `InvalidGuidanceConfig`), and full end-to-end guided simulation.
+- **`GuidanceTest`:** LOS bearing alignment on/off path, zero cross-track error on-path, exact curvature slowdown formula, thrust taper inside `r_goal` down to `0 N` at goal, optional cross-track scaling, error handling (`MissingConfig`, `InvalidLookahead`, `InvalidValue`, `InvalidGuidanceConfig`), and full end-to-end guided simulation (nominal truth feedback).
+- **`IMUTest`:** zero-noise/zero-bias exact analytical body accelerations including the $u r$ centripetal coupling, bias injection, deterministic seeded noise and stream reset, and validation error identifiers.
+- **`KalmanFilter2DTest`:** zero-noise EKF short-run agreement with ground truth, dead-reckoning position drift and monotonic covariance trace growth under noise/bias, symmetry and positive semi-definiteness of `P`, heading wrapping and gyro update, closed-loop estimated-state feedback completion, and invalid dimension/covariance error handling.
 - **`AllocatorTest`, `ControllerTest`, `Robot2DTest`:** mixer round-trip & saturation, angle wrapping & anti-windup, equal/opposite wheel thrust invariants, kinetic energy conservation/dissipation, and legacy schedule simulation.
 

@@ -1,9 +1,9 @@
 % main Root entry script for the 2D Differential-Drive Robot simulation.
 % Initializes paths relative to this script, loads configuration, instantiates
 % the spline path, guidance law, controller, control allocator, robot plant,
-% and simulator orchestrator, executes the closed-loop run, and leaves all
-% simulation objects and logged history (sim, results, config) in the base
-% workspace for interactive inspection.
+% noisy strapdown IMU sensor, dead-reckoning EKF, and simulator orchestrator,
+% executes the closed-loop run with estimated-state feedback, and leaves all
+% simulation objects and logged history in the base workspace for inspection.
 
 close all; clear; clc;
 
@@ -20,9 +20,11 @@ try
     controller = ThrustThetaController(config.control);
     allocator = ControlAllocator(config.robot);
     robot = InWheelRobot2D(config.robot);
+    imu = IMUSensor2D(config.imu);
+    ekf = KalmanFilter2D(config.ekf);
 
-    % 3. Initialize Orchestrator
-    sim = Simulator(config, robot, allocator, controller, path, guidance);
+    % 3. Initialize Orchestrator (closed-loop feedback uses x_hat by default)
+    sim = Simulator(config, robot, allocator, controller, path, guidance, imu, ekf);
 
     % 4. Run Simulation & Export Telemetry to Base Workspace
     sim.run();

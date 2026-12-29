@@ -138,6 +138,7 @@ classdef Robot2DTest < matlab.unittest.TestCase
             config = init_robot_params();
             config.debug = false;
             config.terminal.plot = false;
+            config.ekf.enabled = false; % nominal ground-truth feedback for this test
 
             robot = InWheelRobot2D(config.robot);
             allocator = ControlAllocator(config.robot);

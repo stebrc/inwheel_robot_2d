@@ -11,15 +11,29 @@ classdef Simulator < handle
     %        (T_ref, theta_ref) schedule -> ThrustThetaController -> ControlAllocator
     %        -> InWheelRobot2D
     %
-    % Logs pose, velocities, commands, course angle (chi), sideslip angle (beta),
-    % path tangent angle (theta_p), cross-track error (e_y), heading error (e_psi),
-    % arc-length progress, look-ahead targets, signed curvature (kappa), wrenches,
-    % wheel thrusts, and kinetic energy. Generates dedicated standalone diagnostic
-    % figures gated behind config.terminal.plot.
+    % A noisy strapdown IMU (IMUSensor2D) and dead-reckoning EKF
+    % (KalmanFilter2D) may be supplied explicitly or instantiated automatically
+    % from config.imu and config.ekf. The estimator is advanced using ONLY the
+    % noisy IMU measurement; no external position, GPS, or wheel-odometry aid
+    % is applied, so the dead-reckoning estimate naturally drifts. When
+    % config.ekf.enabled is true, GuidanceController and ThrustThetaController
+    % consume the estimated state x_hat; when false they consume x_true.
+    %
+    % Logs pose, velocities, EKF estimate x_hat, estimation error e_est,
+    % covariance diagonal diag(P), raw IMU measurements, commands, course angle
+    % (chi), sideslip angle (beta), path tangent angle (theta_p), cross-track
+    % error (e_y), heading error (e_psi), arc-length progress, look-ahead
+    % targets, signed curvature (kappa), wrenches, wheel thrusts, and kinetic
+    % energy. Generates 10 dedicated standalone diagnostic figures gated
+    % behind config.terminal.plot.
     %
     % References:
     %   Fossen, T. I. (2021). Handbook of Marine Craft Hydrodynamics and
     %       Motion Control (2nd ed.). Wiley.
+    %   Groves, P. D. (2013). Principles of GNSS, Inertial, and Multisensor
+    %       Integrated Navigation Systems (2nd ed.). Artech House.
+    %   Maybeck, P. S. (1979). Stochastic Models, Estimation, and Control,
+    %       Vol. 1. Academic Press.
     %   Coulter, R. C. (1992). Implementation of the Pure Pursuit Path
     %       Tracking Algorithm. CMU-RI-TR-92-01, Carnegie Mellon University.
     %   Siegwart, R., Nourbakhsh, I. R., & Scaramuzza, D. (2011).
@@ -32,15 +46,21 @@ classdef Simulator < handle
         controller ThrustThetaController
         path SplinePath2D = SplinePath2D.empty(0, 0)
         guidance GuidanceController = GuidanceController.empty(0, 0)
+        imu IMUSensor2D = IMUSensor2D.empty(0, 0)
+        ekf KalmanFilter2D = KalmanFilter2D.empty(0, 0)
         useGuidance (1,1) logical = false
+        hasIMU (1,1) logical = false
+        hasEKF (1,1) logical = false
         history struct = struct()
     end
 
     methods
-        function obj = Simulator(config, robot, allocator, controller, path, guidance)
+        function obj = Simulator(config, robot, allocator, controller, path, guidance, imu, ekf)
             % Simulator Constructor.
             % Optional arguments path (SplinePath2D) and guidance (GuidanceController)
             % enable closed-loop spline path following when both are supplied.
+            % Optional arguments imu (IMUSensor2D) and ekf (KalmanFilter2D)
+            % enable noisy-IMU dead-reckoning closed loop when both are supplied.
             arguments
                 config (1,1) struct
                 robot (1,1) InWheelRobot2D
@@ -48,6 +68,8 @@ classdef Simulator < handle
                 controller (1,1) ThrustThetaController
                 path SplinePath2D = SplinePath2D.empty(0, 0)
                 guidance GuidanceController = GuidanceController.empty(0, 0)
+                imu IMUSensor2D = IMUSensor2D.empty(0, 0)
+                ekf KalmanFilter2D = KalmanFilter2D.empty(0, 0)
             end
 
             hasPath = ~isempty(path);
@@ -61,6 +83,35 @@ classdef Simulator < handle
                     'path and guidance must each be scalar objects.');
             end
             obj.useGuidance = hasPath && hasGuidance;
+
+            hasImuArg = ~isempty(imu);
+            hasEkfArg = ~isempty(ekf);
+            if hasImuArg ~= hasEkfArg
+                error('PIDProject:Simulator:InvalidSensorConfig', ...
+                    'IMUSensor2D and KalmanFilter2D must be provided together.');
+            end
+            if hasImuArg
+                if ~isscalar(imu) || ~isscalar(ekf)
+                    error('PIDProject:Simulator:InvalidSensorConfig', ...
+                        'imu and ekf must each be scalar objects.');
+                end
+                obj.imu = imu;
+                obj.ekf = ekf;
+                obj.hasIMU = true;
+                obj.hasEKF = true;
+            else
+                cfgHasImu = isfield(config, 'imu') && isstruct(config.imu);
+                cfgHasEkf = isfield(config, 'ekf') && isstruct(config.ekf);
+                if cfgHasImu && cfgHasEkf
+                    obj.imu = IMUSensor2D(config.imu);
+                    obj.ekf = KalmanFilter2D(config.ekf);
+                    obj.hasIMU = true;
+                    obj.hasEKF = true;
+                elseif cfgHasImu || cfgHasEkf
+                    error('PIDProject:Simulator:InvalidSensorConfig', ...
+                        'config must define both config.imu and config.ekf when no sensor objects are passed.');
+                end
+            end
 
             if ~isfield(config, 'sim') || ~isstruct(config.sim) || ...
                     ~isfield(config.sim, 'dt') || ~isfield(config.sim, 't_end')
@@ -104,6 +155,11 @@ classdef Simulator < handle
             obj.history = struct( ...
                 't', zeros(nSteps, 1), ...
                 'state', zeros(6, nSteps), ...
+                'x_hat', zeros(6, nSteps), ...
+                'estimationError', zeros(6, nSteps), ...
+                'covarianceDiag', zeros(6, nSteps), ...
+                'imuAccel', zeros(2, nSteps), ...
+                'imuOmegaZ', zeros(nSteps, 1), ...
                 'T_ref', zeros(nSteps, 1), ...
                 'theta_ref', zeros(nSteps, 1), ...
                 'T_cmd', zeros(nSteps, 1), ...
@@ -156,18 +212,56 @@ classdef Simulator < handle
                 end
             end
 
+            if obj.hasIMU
+                obj.imu.reset();
+            end
+            if obj.hasEKF
+                obj.ekf.reset();
+            end
+
             recordedSteps = 0;
             reachedGoal = false;
+            wheelThrustsPrev = zeros(2, 1);
 
             for stepIdx = 1:nSteps
                 t = (stepIdx - 1) * dt;
-                x = obj.robot.state;
+                xTrue = obj.robot.state;
                 energy = obj.robot.computeKineticEnergy();
 
+                % Aligned estimate/covariance at current time t (pre-advance)
+                xHatLog = xTrue;
+                PdiagLog = zeros(6, 1);
+                if obj.hasEKF
+                    xHatLog = obj.ekf.x_hat;
+                    PdiagLog = diag(obj.ekf.P);
+                end
+
+                % 1) True state derivative at current state (held previous
+                %    wheel thrusts) feeds the noisy IMU sensor model.
+                imuAccelLog = zeros(2, 1);
+                imuOmegaLog = 0.0;
+                if obj.hasIMU && obj.hasEKF
+                    xDotTrue = obj.robot.dynamics(xTrue, wheelThrustsPrev);
+                    imuMeas = obj.imu.measure(xDotTrue, xTrue);
+                    imuAccelLog = imuMeas.accel;
+                    imuOmegaLog = imuMeas.omega_z;
+
+                    % 2) Advance EKF with ONLY the noisy IMU measurement
+                    obj.ekf.step(imuMeas.accel, imuMeas.omega_z, dt);
+                end
+
+                % 3) Closed-loop feedback state: estimated x_hat when enabled,
+                %    otherwise true x_true for nominal comparison.
+                if obj.hasEKF && obj.ekf.enabled
+                    xFeedback = obj.ekf.x_hat;
+                else
+                    xFeedback = xTrue;
+                end
+
                 % Sideslip angle beta [rad] and inertial course angle chi [rad]
-                psi = x(3);
-                u = x(4);
-                v = x(5);
+                psi = xTrue(3);
+                u = xTrue(4);
+                v = xTrue(5);
                 if hypot(u, v) < 1e-3
                     beta = 0.0;
                 else
@@ -175,9 +269,9 @@ classdef Simulator < handle
                 end
                 chi = ThrustThetaController.wrapAngleToPi(psi + beta);
 
-                % High-level command source
+                % High-level command source (consumes x_hat, not x_true)
                 if obj.useGuidance
-                    [guidCmd, goalNow, gDiag] = obj.guidance.compute(x, obj.path);
+                    [guidCmd, goalNow, gDiag] = obj.guidance.compute(xFeedback, obj.path);
                     TCmd = guidCmd(1);
                     thetaCmd = guidCmd(2);
 
@@ -198,16 +292,23 @@ classdef Simulator < handle
                     goalNow = false;
                 end
 
-                % Control law: (state, T_cmd, theta_cmd) -> [Fx_cmd; tau_z_cmd]
-                [wrenchCmd, ctrlDiag] = obj.controller.compute(x, TCmd, thetaCmd, dt);
+                % Control law consumes x_hat (not x_true)
+                [wrenchCmd, ctrlDiag] = obj.controller.compute(xFeedback, TCmd, thetaCmd, dt);
 
                 % Control allocation: [Fx_cmd; tau_z_cmd] -> saturated [F_L; F_R]
                 [wheelThrusts, isSat] = obj.allocator.allocate(wrenchCmd);
                 wrenchActual = obj.allocator.invert(wheelThrusts);
 
-                % Log signals
+                % Log signals including aligned estimation telemetry
                 obj.history.t(stepIdx) = t;
-                obj.history.state(:, stepIdx) = x;
+                obj.history.state(:, stepIdx) = xTrue;
+                obj.history.x_hat(:, stepIdx) = xHatLog;
+                eEst = xTrue - xHatLog;
+                eEst(3) = ThrustThetaController.wrapAngleToPi(xTrue(3) - xHatLog(3));
+                obj.history.estimationError(:, stepIdx) = eEst;
+                obj.history.covarianceDiag(:, stepIdx) = PdiagLog;
+                obj.history.imuAccel(:, stepIdx) = imuAccelLog;
+                obj.history.imuOmegaZ(stepIdx) = imuOmegaLog;
                 obj.history.T_ref(stepIdx) = TCmd;
                 obj.history.theta_ref(stepIdx) = thetaCmd;
                 obj.history.T_cmd(stepIdx) = TCmd;
@@ -231,8 +332,9 @@ classdef Simulator < handle
                     break;
                 end
 
-                % Integrate planar rigid-body dynamics
+                % 4) Integrate planar rigid-body dynamics with true thrusts
                 obj.robot.step(wheelThrusts, dt);
+                wheelThrustsPrev = wheelThrusts;
             end
 
             % Trim pre-allocated buffers on early exit
@@ -254,6 +356,14 @@ classdef Simulator < handle
                     fprintf('[Simulator] Complete: pose=[%.2f m, %.2f m, %.2f deg], sat steps=%d/%d, final KE=%.2f J\n', ...
                         xf(1), xf(2), rad2deg(ThrustThetaController.wrapAngleToPi(xf(3))), ...
                         nnz(obj.history.isSaturated), recordedSteps, obj.history.kineticEnergyTotal(end));
+                end
+                if obj.hasEKF
+                    eEnd = obj.history.estimationError(:, end);
+                    fprintf(['[Simulator] EKF: |e_pos|=%.3f m, e_psi=%.2f deg, ', ...
+                        'trace(P)=%.4f, feedback=%d\n'], ...
+                        hypot(eEnd(1), eEnd(2)), rad2deg(eEnd(3)), ...
+                        sum(obj.history.covarianceDiag(:, end)), ...
+                        obj.ekf.enabled);
                 end
             end
 
@@ -287,7 +397,7 @@ classdef Simulator < handle
         end
 
         function plotDiagnosticFigures(obj)
-            % plotDiagnosticFigures Generates 7 dedicated standalone figures.
+            % plotDiagnosticFigures Generates 10 dedicated standalone figures.
             obj.plotFigure1TrajectoryAndVectors();
             obj.plotFigure2AngleTracking();
             if obj.useGuidance
@@ -297,6 +407,11 @@ classdef Simulator < handle
             obj.plotFigure5BodyVelocities();
             obj.plotFigure6WheelThrusts();
             obj.plotFigure7KineticEnergy();
+            if obj.hasEKF
+                obj.plotFigure8TrajectoryDegradation();
+                obj.plotFigure9EstimationErrors();
+                obj.plotFigure10HeadingAndIMU();
+            end
         end
 
         function plotFigure1TrajectoryAndVectors(obj)
@@ -496,6 +611,119 @@ classdef Simulator < handle
             xlabel('Time [s]');
             ylabel('Kinetic Energy [J]');
             title('Robot Kinetic Energy Breakdown');
+            legend('Location', 'best');
+        end
+
+        function plotFigure8TrajectoryDegradation(obj)
+            % Figure 8: True vs. EKF-estimated trajectory and path degradation.
+            Simulator.createFigure('Fig 8: True vs. Estimated Trajectory & Path Degradation', 8);
+            hold on;
+
+            if obj.useGuidance
+                samples = obj.path.getSampledPath();
+                wps = obj.path.waypoints;
+                plot(samples.points(1, :), samples.points(2, :), 'k--', ...
+                    'LineWidth', 1.4, 'DisplayName', 'Spline Path');
+                plot(wps(:, 1), wps(:, 2), 'ko', 'MarkerSize', 6, ...
+                    'MarkerFaceColor', [0.95, 0.80, 0.20], 'DisplayName', 'Waypoints');
+
+                phi = linspace(0.0, 2.0 * pi, 80);
+                rGoal = obj.guidance.r_goal;
+                plot(wps(end, 1) + rGoal * cos(phi), wps(end, 2) + rGoal * sin(phi), ...
+                    'r:', 'LineWidth', 1.3, 'DisplayName', 'Goal Zone');
+            end
+
+            xTrue = obj.history.state(1, :);
+            yTrue = obj.history.state(2, :);
+            xHat = obj.history.x_hat(1, :);
+            yHat = obj.history.x_hat(2, :);
+
+            plot(xTrue, yTrue, 'b-', 'LineWidth', 1.9, ...
+                'DisplayName', 'True trajectory x_{true}(t)');
+            plot(xHat, yHat, 'r--', 'LineWidth', 1.6, ...
+                'DisplayName', 'EKF estimate x_{hat}(t)');
+            plot(xTrue(1), yTrue(1), 'go', 'MarkerSize', 8, ...
+                'MarkerFaceColor', 'g', 'DisplayName', 'Start');
+            plot(xTrue(end), yTrue(end), 'bs', 'MarkerSize', 7, ...
+                'MarkerFaceColor', 'b', 'DisplayName', 'True End');
+            plot(xHat(end), yHat(end), 'r^', 'MarkerSize', 7, ...
+                'MarkerFaceColor', 'r', 'DisplayName', 'EKF End');
+
+            grid on;
+            axis equal;
+            xlabel('X [m]');
+            ylabel('Y [m]');
+            title('True vs. Estimated Trajectory & Path Degradation (Dead Reckoning)');
+            legend('Location', 'best');
+        end
+
+        function plotFigure9EstimationErrors(obj)
+            % Figure 9: Position estimation errors with +/-3-sigma bounds.
+            Simulator.createFigure('Fig 9: Estimation Errors & 3-Sigma Covariance Bounds', 9);
+            hold on;
+
+            t = obj.history.t;
+            e = obj.history.estimationError;
+            ex = e(1, :).';
+            ey = e(2, :).';
+            drift = hypot(ex, ey);
+
+            Pdiag = max(obj.history.covarianceDiag, 0.0);
+            sigX = 3.0 * sqrt(Pdiag(1, :).');
+            sigY = 3.0 * sqrt(Pdiag(2, :).');
+            sigDrift = 3.0 * sqrt(Pdiag(1, :).' + Pdiag(2, :).');
+
+            plot(t, ex, 'b-', 'LineWidth', 1.5, 'DisplayName', 'e_x = x - x_{hat}');
+            plot(t, ey, '-', 'Color', [0.00, 0.68, 0.85], ...
+                'LineWidth', 1.4, 'DisplayName', 'e_y = y - y_{hat}');
+            plot(t, drift, 'k-', 'LineWidth', 1.9, ...
+                'DisplayName', '||p - p_{hat}||');
+            plot(t, +sigX, 'r--', 'LineWidth', 1.1, ...
+                'DisplayName', '+/-3\sigma_x bound');
+            plot(t, -sigX, 'r--', 'LineWidth', 1.1, 'HandleVisibility', 'off');
+            plot(t, +sigY, ':', 'Color', [0.75, 0.00, 0.75], ...
+                'LineWidth', 1.2, 'DisplayName', '+/-3\sigma_y bound');
+            plot(t, -sigY, ':', 'Color', [0.75, 0.00, 0.75], ...
+                'LineWidth', 1.2, 'HandleVisibility', 'off');
+            plot(t, sigDrift, '-.', 'Color', [0.45, 0.45, 0.45], ...
+                'LineWidth', 1.0, 'DisplayName', '3\sigma drift bound');
+
+            grid on;
+            xlabel('Time [s]');
+            ylabel('Position Error / Bound [m]');
+            title('Estimation Errors & 3-Sigma Covariance Bounds');
+            legend('Location', 'best');
+        end
+
+        function plotFigure10HeadingAndIMU(obj)
+            % Figure 10: True vs. estimated heading and raw IMU signals.
+            Simulator.createFigure('Fig 10: Heading Estimation & IMU Measurements', 10);
+
+            t = obj.history.t;
+            psiTrueU = Simulator.unwrapAligned(obj.history.state(3, :).', 0.0);
+            psiHatU = Simulator.unwrapAligned(obj.history.x_hat(3, :).', psiTrueU(1));
+
+            yyaxis left;
+            plot(t, rad2deg(psiTrueU), 'b-', 'LineWidth', 1.8, ...
+                'DisplayName', '\psi_{true} [deg]');
+            hold on;
+            plot(t, rad2deg(psiHatU), 'r--', 'LineWidth', 1.6, ...
+                'DisplayName', '\psi_{hat} [deg]');
+            ylabel('Heading \psi [deg]');
+
+            yyaxis right;
+            plot(t, obj.history.imuOmegaZ, '-', 'Color', [0.85, 0.33, 0.10], ...
+                'LineWidth', 1.1, 'DisplayName', 'Gyro \omega_z [rad/s]');
+            hold on;
+            plot(t, obj.history.imuAccel(1, :), '-', 'Color', [0.00, 0.68, 0.85], ...
+                'LineWidth', 1.0, 'DisplayName', 'Accel a_x [m/s^2]');
+            plot(t, obj.history.imuAccel(2, :), ':', 'Color', [0.49, 0.18, 0.56], ...
+                'LineWidth', 1.2, 'DisplayName', 'Accel a_y [m/s^2]');
+            ylabel('Raw IMU Signals [rad/s] or [m/s^2]');
+
+            grid on;
+            xlabel('Time [s]');
+            title('Heading Estimation & Raw IMU Measurements');
             legend('Location', 'best');
         end
     end

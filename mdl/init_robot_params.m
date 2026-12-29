@@ -18,6 +18,10 @@ function config = init_robot_params()
     %       Tracking Algorithm. CMU-RI-TR-92-01, Carnegie Mellon University.
     %   Astrom, K. J., & Murray, R. M. (2008). Feedback Systems: An
     %       Introduction for Scientists and Engineers. Princeton University Press.
+    %   Groves, P. D. (2013). Principles of GNSS, Inertial, and Multisensor
+    %       Integrated Navigation Systems (2nd ed.). Artech House.
+    %   Maybeck, P. S. (1979). Stochastic Models, Estimation, and Control,
+    %       Vol. 1. Academic Press.
 
     % Robot Physical Parameters & Actuation Limits
     config.robot.m = 15.0;             % Robot mass [kg]
@@ -82,7 +86,24 @@ function config = init_robot_params()
     config.sim.T_ref = [20.0, 20.0, 15.0, 0.0];                  % Thrust cmd [N]
     config.sim.theta_ref = [0.0, pi/2, -3*pi/4, -3*pi/4];        % Heading cmd [rad]
 
+    % IMU Sensor Noise Model (body-frame strapdown measurements)
+    config.imu.accel_noise_std = 0.15;                    % Accelerometer white noise std [m/s^2]
+    config.imu.gyro_noise_std = 0.01;                     % Gyro white noise std [rad/s]
+    config.imu.accel_bias = [0.02; -0.015];               % Constant accelerometer bias [m/s^2]
+    config.imu.gyro_bias = 0.002;                         % Constant gyro bias [rad/s]
+    config.imu.seed = 42;                                 % Deterministic RNG seed (integer)
+    config.imu.debug = false;                             % Per-sample IMU logging flag
+
+    % Dead-Reckoning Extended Kalman Filter (IMU-only prediction, no position aid)
+    config.ekf.x0_hat = config.robot.x0;                  % Initial EKF state estimate (6x1)
+    config.ekf.P0 = diag([1e-4, 1e-4, 1e-5, 1e-4, 1e-4, 1e-5]); % Initial covariance (6x6 SPD)
+    % State process noise (6x6 PSD); a 3x3 IMU input covariance is also accepted
+    config.ekf.Q = diag([1e-9, 1e-9, 1e-8, 1e-6, 1e-6, 1e-4]);
+    config.ekf.R_gyro = config.imu.gyro_noise_std^2;      % Gyro yaw-rate variance [rad^2/s^2]
+    config.ekf.enabled = true;                            % true: feedback x_hat; false: feedback x_true
+    config.ekf.debug = false;                             % Per-step EKF logging flag
+
     % Global Debug and Visualization Flags
     config.debug = true;               % High-level simulation progress logging
-    config.terminal.plot = true;       % Enable post-simulation diagnostic plots
+    config.terminal.plot = true;       % Enable 10 dedicated post-simulation diagnostic figures
 end
