@@ -64,8 +64,8 @@ classdef GuidanceController < handle
         emergency_clearance (1,1) double {mustBeFinite, mustBeNonnegative} = 0.50 % Strong deceleration clearance [m]
         pivot_clearance (1,1) double {mustBeFinite, mustBeNonnegative} = 0.30     % Pivot-before-drive clearance [m]
         closing_speed_gain (1,1) double {mustBeFinite, mustBeNonnegative} = 1.0   % Closing-speed weight boost [s/m]
-        max_closing_boost (1,1) double {mustBeFinite, mustBeGreaterThanOrEqual(1.0)} = 3.0 % Closing boost cap [-]
-        radial_behind_factor (1,1) double {mustBeFinite, mustBeGreaterThanOrEqual(0.0), mustBeLessThanOrEqual(1.0)} = 0.20 % Behind-LOS radial attenuation [-]
+        max_closing_boost (1,1) double {mustBeFinite, mustBeGreaterThanOrEqual(max_closing_boost,1.0)} = 3.0 % Closing boost cap [-]
+        radial_behind_factor (1,1) double {mustBeFinite, mustBeGreaterThanOrEqual(radial_behind_factor,0.0), mustBeLessThanOrEqual(radial_behind_factor,1.0)} = 0.20 % Behind-LOS radial attenuation [-]
         debug (1,1) logical = false                                    % Debug logging flag
     end
 
