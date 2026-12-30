@@ -133,9 +133,14 @@ function config = init_robot_params()
     % only the instantaneous snapshot of centers and radii (law-agnostic).
     config.obstacles.enabled = true;           % Enable obstacle avoidance
     config.obstacles.robot_radius = 0.35;      % Robot radius [m]
-    config.obstacles.safety_margin = 0.45;     % Additional safety margin [m]
-    config.obstacles.influence_dist = 2.5;     % Repulsion/steering range beyond R_eff [m]
-    config.obstacles.k_rep = 1.5;              % Repulsive/detour gain [-]
+    config.obstacles.safety_margin = 0.60;     % Additional safety margin [m] (absorbs EKF error + yaw lag)
+    config.obstacles.influence_dist = 3.5;     % Repulsion/steering range beyond R_eff [m]
+    config.obstacles.k_rep = 2.5;              % Repulsive/detour gain [-] (dominates LOS near R_eff)
+    config.obstacles.emergency_clearance = 0.50; % Strong thrust taper below this clearance [m]
+    config.obstacles.pivot_clearance = 0.30;     % Pivot-before-drive clearance band [m]
+    config.obstacles.closing_speed_gain = 1.0;   % Repulsive boost per closing speed [s/m]
+    config.obstacles.max_closing_boost = 3.0;    % Maximum closing-speed boost cap [-]
+    config.obstacles.radial_behind_factor = 0.20;% Radial repulsion retained behind LOS [-]
     config.obstacles.debug = false;            % Per-step obstacle logging flag
     config.obstacles.list = struct( ...
         'center', {[8.0; 2.5], [13.0; 6.5], [22.0; 3.0]}, ...

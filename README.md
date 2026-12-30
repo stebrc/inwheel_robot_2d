@@ -5,7 +5,7 @@ This project models, guides, allocates, controls, and simulates a **2D planar di
 
 The closed loop also includes a noisy strapdown 2D IMU sensor model (`IMUSensor2D`), a configurable fixed beacon array (`RangeBearingSensor2D`), a weighted nonlinear least-squares multilateration estimator (`MultilaterationEstimator`), and a 6-state Extended Kalman Filter (`KalmanFilter2D`). IMU prediction runs at every time step, producing IMU-only dead reckoning that naturally drifts. When `config.beacons.enabled = true`, the EKF is periodically corrected by a global 2D position fix $\mathbf{p}_{ml}$ computed from noisy beacon ranges and body-frame bearings, with an analytically propagated position covariance $\mathbf{R}_{pos}$ (not a hardcoded constant) applied through the Joseph-form update `KalmanFilter2D.updatePosition`. Setting `config.beacons.enabled = false` isolates the drifting IMU-only dead-reckoning baseline so both modes can be compared directly. `GuidanceController` and `ThrustThetaController` consume the estimated state $\hat{\mathbf{x}}$ when `config.ekf.enabled = true` (or the true state $\mathbf{x}_{\mathrm{true}}$ when disabled for nominal comparison), closing the loop on the estimate.
 
-The closed loop also supports configurable circular obstacles (`ObstacleField2D`), including static obstacles and faster factory-like repetitive agents (e.g., AGVs or forklifts) that cycle back and forth at constant speed along fixed lines. The obstacle motion law is strictly internal to `ObstacleField2D`; `GuidanceController` receives only the instantaneous snapshot of obstacle centers and radii and applies a law-agnostic, smooth repulsive plus tangential reactive detour around each inflated obstacle boundary (`R_eff = r_obs + robot_radius + safety_margin`) before rejoining the spline. `GuidanceController` exposes the exact internal thought-process vectors (`u_los`, `f_rep_total`, `f_tan_total`, `u_blend`, `activeMask`, `d_clear`), which `Simulator` logs at every step for a real-time Figure 15 guidance animation (with optional animated-GIF export), alongside obstacle centers, true minimum clearance, collision flags, and post-run Figures 13–14.
+The closed loop also supports configurable circular obstacles (`ObstacleField2D`), including static obstacles and faster factory-like repetitive agents (e.g., AGVs or forklifts) that cycle back and forth at constant speed along fixed lines. The obstacle motion law is strictly internal to `ObstacleField2D`; `GuidanceController` receives only the instantaneous snapshot of obstacle centers and radii, applies a law-agnostic quartic repulsive plus tangential reactive detour around each inflated obstacle boundary (`R_eff = r_obs + robot_radius + safety_margin`), boosts repulsion from finite-difference closing speed, and adds emergency pivot-before-drive thrust tapering when clearance is tight before rejoining the spline. `GuidanceController` exposes the exact internal thought-process vectors (`u_los`, `f_rep_total`, `f_tan_total`, `u_blend`, `activeMask`, `d_clear`), which `Simulator` logs at every step for a real-time Figure 15 guidance animation (with optional animated-GIF export), alongside obstacle centers, true minimum clearance, collision flags, and post-run Figures 13–14.
 
 The codebase follows MATLAB R2023b+ OOP engineering standards: strict `arguments` validation, explicit valid defaults on all constrained `classdef` properties, custom error identifiers, SI physical units, decoupled configuration, optional diagnostic plots, and `matlab.unittest.TestCase` verification—using **only base MATLAB** (no Curve Fitting, Mapping, or Optimization Toolboxes required).
 
@@ -252,36 +252,62 @@ d_{\mathrm{min}}(t) = \min_i \left(\|\mathbf{p}_{\mathrm{true}}(t) - \mathbf{c}_
 $$
 
 ### Reactive Obstacle Avoidance Law (`GuidanceController`)
-Following the reactive avoidance principle of Khatib (1986) and the Vector Field Histogram of Borenstein & Koren (1991), avoidance uses only the instantaneous feedback position $\hat{\mathbf{p}} = \hat{\mathbf{x}}(1{:}2)$ (or $\mathbf{x}_{\mathrm{true}}(1{:}2)$ when the EKF is disabled) and the instantaneous snapshot $\{\mathbf{c}_i, r_i\}$; no obstacle motion model or future trajectory prediction is used. For each obstacle define the inflated effective radius, clearance, and unit radial direction:
+Following the reactive avoidance principle of Khatib (1986) and the Vector Field Histogram of Borenstein & Koren (1991), avoidance uses only the instantaneous feedback position $\hat{\mathbf{p}} = \hat{\mathbf{x}}(1{:}2)$ (or $\mathbf{x}_{\mathrm{true}}(1{:}2)$ when the EKF is disabled) and the instantaneous snapshot $\{\mathbf{c}_i, r_i\}$; no obstacle motion model or future trajectory prediction is used. In addition, consecutive snapshot centers are finite-differenced over the simulation time step $\Delta t$ to estimate an instantaneous obstacle velocity strictly from the same snapshot interface:
+
+$$
+\hat{\mathbf{v}}_i^{(k)} = \frac{\mathbf{c}_i^{(k)} - \mathbf{c}_i^{(k-1)}}{\Delta t}
+$$
+
+For each obstacle define the inflated effective radius, clearance, and unit radial direction:
 
 $$
 R_{\mathrm{eff},i} = r_i + r_{\mathrm{robot}} + \delta_{\mathrm{safety}}, \qquad d_{\mathrm{clear},i} = \|\hat{\mathbf{p}} - \mathbf{c}_i\|_2 - R_{\mathrm{eff},i}, \qquad \mathbf{n}_i = \frac{\hat{\mathbf{p}} - \mathbf{c}_i}{\|\hat{\mathbf{p}} - \mathbf{c}_i\|_2}
 $$
 
-Let $\mathbf{u}_{\mathrm{los}} = [\cos\theta_{\mathrm{nom}};\, \sin\theta_{\mathrm{nom}}]$ be the nominal LOS unit vector. Only obstacles with $d_{\mathrm{clear},i} < d_{\mathrm{inf}}$ (`config.obstacles.influence_dist`) contribute, each weighted by a $C^1$ smoothstep that vanishes at $d_{\mathrm{inf}}$:
+Let $\mathbf{u}_{\mathrm{los}} = [\cos\theta_{\mathrm{nom}};\, \sin\theta_{\mathrm{nom}}]$ be the nominal LOS unit vector. Only obstacles with $d_{\mathrm{clear},i} < d_{\mathrm{inf}}$ (`config.obstacles.influence_dist = 3.5 m`) contribute, each weighted by a quartic $C^1$ smoothstep that vanishes at $d_{\mathrm{inf}}$ and concentrates steering authority near $R_{\mathrm{eff}}$:
 
 $$
-q_i = \mathrm{clip}\!\left(1 - \frac{d_{\mathrm{clear},i}}{d_{\mathrm{inf}}},\, 0,\, 1\right), \qquad w_i = 3q_i^2 - 2q_i^3
+q_i = \mathrm{clip}\!\left(1 - \frac{d_{\mathrm{clear},i}}{d_{\mathrm{inf}}},\, 0,\, 1\right), \qquad w_i = q_i^4\left(5 - 4q_i\right)
 $$
 
-A tangential detour direction is $\mathbf{t}_i = \sigma_i[-\mathbf{n}_{i,y};\, \mathbf{n}_{i,x}]$, where the discrete side $\sigma_i \in \{+1,-1\}$ is selected from $\mathrm{sign}([-\mathbf{n}_{i,y};\, \mathbf{n}_{i,x}]^\top \mathbf{u}_{\mathrm{los}})$ on first detection and held fixed while the obstacle remains inside $d_{\mathrm{inf}}$ to prevent head-on oscillation and deadlock. The blended desired direction and heading command are
+A law-agnostic closing-speed boost multiplies the weight when an obstacle approaches the robot along the outward normal, using only finite-differenced snapshot centers (when $\Delta t$ is supplied and a previous snapshot exists; otherwise $b_i = 1$):
 
 $$
-\mathbf{v}_{\mathrm{des}} = \mathbf{u}_{\mathrm{los}} + k_{\mathrm{rep}} \sum_{i=1}^{M} w_i \left(f_{\mathrm{front},i}\,\mathbf{t}_i + \rho_i\,\mathbf{n}_i\right), \qquad \theta_{\mathrm{cmd}} = \mathrm{atan2}\!\left(v_{\mathrm{des},y},\, v_{\mathrm{des},x}\right)
+v_{\mathrm{close},i} = \max\!\left(0,\, (\hat{\mathbf{v}}_i^{(k)})^\top \mathbf{n}_i\right), \qquad b_i = \min\!\left(b_{\max},\, 1 + k_{\mathrm{close}}\,v_{\mathrm{close},i}\right), \qquad \tilde{w}_i = b_i w_i
 $$
 
-with tangential fade $f_{\mathrm{front},i} = \tfrac{1}{2}(1 - \mathbf{n}_i^\top \mathbf{u}_{\mathrm{los}})$ that decays once the obstacle is behind the robot, inward radial term $\rho_i = 0.25 + 0.25\,\mathrm{clip}(-d_{\mathrm{clear},i}/\max(R_{\mathrm{eff},i}, 0.1),\, 0,\, 1)$ that strengthens near or inside the inflated ring, and gain $k_{\mathrm{rep}}$ (`config.obstacles.k_rep`). Thrust is modestly tapered for steering authority when clearance is tight:
+The tangential detour direction is $\mathbf{t}_i = \sigma_i[-\mathbf{n}_{i,y};\, \mathbf{n}_{i,x}]$, where the discrete side $\sigma_i \in \{+1,-1\}$ is selected from $\mathrm{sign}([-\mathbf{n}_{i,y};\, \mathbf{n}_{i,x}]^\top \mathbf{u}_{\mathrm{los}})$ on first detection and held fixed while the obstacle remains inside $d_{\mathrm{inf}}$ to prevent head-on oscillation and deadlock. The blended desired direction and heading command are
 
 $$
-T_{\mathrm{cmd}} = T_{\mathrm{cmd,nom}}\,\max\!\left(0,\, 1 - 0.35\max_i w_i\right)
+\mathbf{v}_{\mathrm{des}} = \mathbf{u}_{\mathrm{los}} + k_{\mathrm{rep}} \sum_{i=1}^{M} \tilde{w}_i \left(f_{\mathrm{front},i}\,\mathbf{t}_i + \rho_i\,\mathbf{n}_i\right), \qquad \theta_{\mathrm{cmd}} = \mathrm{atan2}\!\left(v_{\mathrm{des},y},\, v_{\mathrm{des},x}\right)
 $$
 
-Because $w_i \to 0$ smoothly at $d_{\mathrm{inf}}$, the nominal LOS guidance law is recovered exactly once the obstacle is cleared, allowing the robot to rejoin the spline naturally.
+with tangential fade $f_{\mathrm{front},i} = \tfrac{1}{2}(1 - \mathbf{n}_i^\top \mathbf{u}_{\mathrm{los}})$ that decays once the obstacle is behind the robot, inward radial term
+
+$$
+\rho_i = \left(0.25 + 0.25\,\mathrm{clip}\!\left(\frac{-d_{\mathrm{clear},i}}{\max(R_{\mathrm{eff},i}, 0.1)},\, 0,\, 1\right)\right)\left(\rho_{\mathrm{behind}} + (1 - \rho_{\mathrm{behind}})f_{\mathrm{front},i}\right)
+$$
+
+with behind-LOS radial attenuation $\rho_{\mathrm{behind}} = 0.20$ and gain $k_{\mathrm{rep}}$ (`config.obstacles.k_rep = 2.5`). Thrust is tapered modestly for steering authority, then strongly reduced inside the emergency clearance band and multiplied by $\max(0,\cos e_\psi)$ inside the pivot-before-drive band:
+
+$$
+d_{\mathrm{clear,min}} = \min_{i:\,\mathrm{active}} d_{\mathrm{clear},i}, \qquad s_{\mathrm{obs}} = \max\!\left(0,\, 1 - 0.35\min\!\left(1,\, \max_i \tilde{w}_i\right)\right)
+$$
+
+$$
+s_{\mathrm{emerg}} = \begin{cases}\max\!\left(0.05,\, 1 - 0.95\,\mathrm{clip}\!\left(\dfrac{d_{\mathrm{emerg}} - d_{\mathrm{clear,min}}}{d_{\mathrm{emerg}}},\,0,\,1\right)\right), & d_{\mathrm{clear,min}} < d_{\mathrm{emerg}}, \\ 1, & \text{otherwise},\end{cases} \qquad s_{\mathrm{pivot}} = \begin{cases}\max\!\left(0,\, \cos e_\psi\right), & d_{\mathrm{clear,min}} < d_{\mathrm{pivot}}, \\ 1, & \text{otherwise},\end{cases}
+$$
+
+$$
+e_\psi = \mathrm{atan2}\!\left(\sin(\theta_{\mathrm{cmd}} - \psi),\, \cos(\theta_{\mathrm{cmd}} - \psi)\right), \qquad T_{\mathrm{cmd}} = T_{\mathrm{cmd,nom}}\,s_{\mathrm{obs}}\,s_{\mathrm{emerg}}\,s_{\mathrm{pivot}}
+$$
+
+where $T_{\mathrm{cmd,nom}}$ already includes the curvature, optional cross-track, and goal-ramp scales, $d_{\mathrm{emerg}} = 0.50\text{ m}$, $d_{\mathrm{pivot}} = 0.30\text{ m}$, $k_{\mathrm{close}} = 1.0\text{ s/m}$, and $b_{\max} = 3.0$. Because $w_i \to 0$ smoothly at $d_{\mathrm{inf}}$, the nominal LOS guidance law is recovered exactly once the obstacle is cleared, allowing the robot to rejoin the spline naturally.
 
 For transparent visualization and testing, `GuidanceController.compute` returns the exact internal thought-process vectors in its diagnostics struct: the nominal LOS unit vector $\mathbf{u}_{\mathrm{los}}$, the summed repulsive push $\mathbf{f}_{\mathrm{rep,total}}$, the summed tangential detour $\mathbf{f}_{\mathrm{tan,total}}$, the resulting blended command direction $\mathbf{u}_{\mathrm{blend}}$, the active mask, and the signed clearances to every inflated obstacle:
 
 $$
-\mathbf{f}_{\mathrm{rep,total}} = k_{\mathrm{rep}} \sum_{i=1}^{M} \mathbf{1}_{[d_{\mathrm{clear},i} < d_{\mathrm{inf}}]}\, w_i\,\rho_i\,\mathbf{n}_i, \qquad \mathbf{f}_{\mathrm{tan,total}} = k_{\mathrm{rep}} \sum_{i=1}^{M} \mathbf{1}_{[d_{\mathrm{clear},i} < d_{\mathrm{inf}}]}\, w_i\,f_{\mathrm{front},i}\,\mathbf{t}_i
+\mathbf{f}_{\mathrm{rep,total}} = k_{\mathrm{rep}} \sum_{i=1}^{M} \mathbf{1}_{[d_{\mathrm{clear},i} < d_{\mathrm{inf}}]}\,\tilde{w}_i\,\rho_i\,\mathbf{n}_i, \qquad \mathbf{f}_{\mathrm{tan,total}} = k_{\mathrm{rep}} \sum_{i=1}^{M} \mathbf{1}_{[d_{\mathrm{clear},i} < d_{\mathrm{inf}}]}\,\tilde{w}_i\,f_{\mathrm{front},i}\,\mathbf{t}_i
 $$
 
 $$
@@ -444,9 +470,14 @@ Defined in `mdl/init_robot_params.m`:
 | `config.beacons.debug` | `(1,1) logical` | `false` | — | Per-measurement beacon logging |
 | `config.obstacles.enabled` | `(1,1) logical` | `true` | — | Enables static/factory-repetitive obstacle avoidance |
 | `config.obstacles.robot_radius` | `(1,1) double` | `0.35` | m | Robot collision radius in obstacle clearance checks |
-| `config.obstacles.safety_margin` | `(1,1) double` | `0.45` | m | Additional safety margin outside actual obstacle boundary |
-| `config.obstacles.influence_dist` | `(1,1) double` | `2.5` | m | Reactive steering range beyond inflated radius $R_{\mathrm{eff}}$ |
-| `config.obstacles.k_rep` | `(1,1) double` | `1.5` | — | Repulsive/radial and tangential detour gain |
+| `config.obstacles.safety_margin` | `(1,1) double` | `0.60` | m | Additional safety margin outside actual obstacle boundary (absorbs EKF error and yaw lag) |
+| `config.obstacles.influence_dist` | `(1,1) double` | `3.5` | m | Reactive steering range beyond inflated radius $R_{\mathrm{eff}}$ |
+| `config.obstacles.k_rep` | `(1,1) double` | `2.5` | — | Repulsive/radial and tangential detour gain (dominates LOS near $R_{\mathrm{eff}}$) |
+| `config.obstacles.emergency_clearance` | `(1,1) double` | `0.50` | m | Clearance below which thrust is strongly tapered (turn before driving into obstacle) |
+| `config.obstacles.pivot_clearance` | `(1,1) double` | `0.30` | m | Clearance below which thrust is multiplied by $\max(0,\cos e_\psi)$ (pivot before drive) |
+| `config.obstacles.closing_speed_gain` | `(1,1) double` | `1.0` | s/m | Repulsive weight boost per unit finite-difference closing speed |
+| `config.obstacles.max_closing_boost` | `(1,1) double` | `3.0` | — | Upper cap on closing-speed boost multiplier |
+| `config.obstacles.radial_behind_factor` | `(1,1) double` | `0.20` | — | Residual radial repulsion factor for obstacles behind the LOS |
 | `config.obstacles.debug` | `(1,1) logical` | `false` | — | Per-obstacle initialization logging |
 | `config.obstacles.list` | struct array | 3 obstacles | m, m/s, m | Each entry: `center` (`2x1` [m]), `radius` (`> 0` [m]), `speed` (`>= 0` [m/s], `0` = static), `direction` (`2x1` fixed line vector, normalized internally), `travel_half_span` (`> 0` [m]), optional `initial_sign` (`+1` or `-1`, default `+1`) |
 | `config.obstacles.list(1)` | struct | center `[8.0; 2.5]`, radius `0.5`, speed `0.0`, half-span `1.0` | m | Static obstacle directly on the S-curve at waypoint `[8.0; 2.5]` |
@@ -521,10 +552,10 @@ Analytical pre-flight simulation with identical not-a-knot cubic spline, LOS gui
 
 ### Obstacle Avoidance Behavior (Default Obstacles Enabled)
 - **Default obstacle set:** 1 static circle of radius `0.5 m` directly on the spline at waypoint `[8.0; 2.5]`, plus 2 faster factory-agent circles of radius `0.45 m` crossing the S-curve laterally at `1.4 m/s` (center `[13.0; 6.5]`, direction `[0; 1]`, half-span `2.0 m`, `initial_sign = +1`) and `1.2 m/s` (center `[22.0; 3.0]`, direction `[0; 1]`, half-span `2.0 m`, `initial_sign = -1`). Their back-and-forth periods are `5.71 s` and `6.67 s`, so both agents visibly cycle multiple times during the run. Motion is exact piecewise-constant back-and-forth travel along each fixed direction line with instantaneous sign reversal at $\pm h_i$.
-- **Closed-loop outcome:** the robot detects each inflated obstacle boundary $R_{\mathrm{eff},i} = r_i + 0.35 + 0.45 = r_i + 0.80\text{ m}$ inside `2.5 m` influence range, selects a consistent tangential detour side, smoothly leaves and rejoins the spline, and reaches the goal before `t_end = 20.0 s` with **zero collisions** and positive true minimum clearance (nominal pre-flight simulation with the identical guidance/controller/RK4 equations reaches the goal near `t ≈ 15.9 s` with minimum true clearance approximately `0.60 m` at `config.obstacles.k_rep = 1.5`). Setting `config.obstacles.enabled = false` isolates the nominal no-obstacle tracking response (`max |e_y| ≈ 0.20 m`).
-- **Law-agnostic interface:** `GuidanceController.compute` accepts only a snapshot containing `centers` (`2xM`) and `radii` (`1xM`); passing no snapshot or an empty snapshot reproduces the exact nominal LOS commands, preserving backward compatibility.
+- **Closed-loop outcome:** the robot detects each inflated obstacle boundary $R_{\mathrm{eff},i} = r_i + 0.35 + 0.60 = r_i + 0.95\text{ m}$ inside the `3.5 m` influence range, applies quartic repulsion with closing-speed boost and emergency pivot-before-drive tapering, selects a consistent tangential detour side, smoothly leaves and rejoins the spline, and reaches the goal before `t_end = 20.0 s` with **zero collisions** and positive true minimum clearance. With the updated defaults (`safety_margin = 0.60 m`, `influence_dist = 3.5 m`, `k_rep = 2.5`, emergency/pivot bands `0.50/0.30 m`, closing boost `1.0 s/m` capped at `3.0`), the closed-loop simulation finishes with Fig 14 reporting positive minimum clearance and `collisions=0` over the entire run; the nominal no-sensor truth baseline finishes near `t ≈ 18.6 s` with minimum true clearance near `0.9 m`, while the full default beacon-aided EKF run remains collision-free and reaches the goal before `20 s`. Setting `config.obstacles.enabled = false` isolates the nominal no-obstacle tracking response (`max |e_y| ≈ 0.20 m`).
+- **Law-agnostic interface:** `GuidanceController.compute` accepts only a snapshot containing `centers` (`2xM`) and `radii` (`1xM`) plus optional `dt` for finite-difference closing-speed estimation; passing no snapshot or an empty snapshot reproduces the exact nominal LOS commands, preserving backward compatibility. No obstacle motion law, velocity, direction, or travel span is passed in.
 - **Thought-process vectors:** every guidance call returns `u_los` (`2x1` unit), `f_rep_total` (`2x1`), `f_tan_total` (`2x1`), `u_blend` (`2x1` unit, equal to $[\cos\theta_{\mathrm{cmd}}; \sin\theta_{\mathrm{cmd}}]$), `activeMask` (`1xM` logical, true iff $d_{\mathrm{clear},i} < d_{\mathrm{inf}}$), and `d_clear` (`1xM` [m]); `Simulator` logs them at every step as `guidanceULos`, `guidanceFRep`, `guidanceFTan`, `guidanceUBlend`, `guidanceActiveMask`, `guidanceDClear`, and `guidancePosition`.
-- **Static straight-path test:** with a single stationary obstacle directly on a straight path from `[0; 0]` to `[10; 0]`, guidance produces a positive-`y` lateral detour with strictly positive minimum clearance, reaches the goal, and logs `obstacleCenters` of size `2x1xN`.
+- **Static straight-path test:** with a single stationary obstacle directly on a straight path from `[0; 0]` to `[10; 0]`, guidance selects a locked tangential side and produces a clear lateral detour (`max |y| > 0.5 m`) with strictly positive minimum clearance, reaches the goal, and logs `obstacleCenters` of size `2x1xN`.
 
 ### Unit Test Coverage
 - **`SplinePath2DTest`:** exact waypoint interpolation (`Nx2` and `2xN`), collinear straight-line invariants (`kappa = 0`, constant heading), CCW/CW circular arc curvature (`±1/R` within `5e-3`), closest-point projection & cross-track error sign, look-ahead clamping, and validation errors (`InsufficientWaypoints`, `DuplicateWaypoints`, `InvalidLookahead`).
@@ -533,6 +564,6 @@ Analytical pre-flight simulation with identical not-a-knot cubic spline, LOS gui
 - **`RangeBearingSensor2DTest`:** zero-noise exact ranges and wrapped body-frame bearings, bearing wrapping across $\pm\pi$, `max_range` visibility masking and `NaN` entries, deterministic seeded noise and `reset`, and validation error identifiers.
 - **`MultilaterationEstimatorTest`:** zero-noise exact position recovery within `1e-6 m` for $M = 2, 3, 4$, range-only mode and insufficient-beacon error, covariance trace scaling quadratically with noise standard deviation (doubling $\sigma_r$ quadruples `trace(R_pos)`), larger covariance for collinear/clustered poor geometry, validation errors, and closed-loop beacon-aided error strictly below IMU-only dead reckoning.
 - **`KalmanFilter2DTest`:** zero-noise EKF short-run agreement with ground truth, dead-reckoning position drift and monotonic covariance trace growth under noise/bias, symmetry and positive semi-definiteness of `P`, heading wrapping and gyro update, `updatePosition` trace shrinkage with Joseph-form symmetry/PSD and validation errors, closed-loop estimated-state feedback completion, and invalid dimension/covariance error handling.
-- **`ObstacleField2DTest`:** exact static obstacle invariance at its initial center, constant-speed back-and-forth motion along a normalized fixed line with strict sign reversal at $\pm h_i$ (`travel_half_span`, including negative `initial_sign` and omitted-sign `+1` default), snapshot exposing only `centers` and `radii`, validation errors for missing/malformed configuration fields, disabled field behavior (`Inf` clearance, no collision), guidance thought-process diagnostics (`u_los`/`u_blend` unit norms, `u_blend = [cos(theta_cmd); sin(theta_cmd)]`, `activeMask` true inside `influence_dist`, finite `d_clear`, zero forces when inactive or with no obstacles), static obstacle avoidance on a straight path with positive clearance and goal arrival, and closed-loop factory-agent obstacle avoidance with zero collisions (`min true clearance >= 0`), active/inactive masks, and logged center history of size `2xMxN` plus thought-vector history of size `2xN` (`nObs x N` for `activeMask`/`d_clear`).
+- **`ObstacleField2DTest`:** exact static obstacle invariance at its initial center, constant-speed back-and-forth motion along a normalized fixed line with strict sign reversal at $\pm h_i$ (`travel_half_span`, including negative `initial_sign` and omitted-sign `+1` default), snapshot exposing only `centers` and `radii`, validation errors for missing/malformed configuration fields, disabled field behavior (`Inf` clearance, no collision), guidance thought-process diagnostics (`u_los`/`u_blend` unit norms, `u_blend = [cos(theta_cmd); sin(theta_cmd)]`, `activeMask` true inside `influence_dist`, finite `d_clear`, zero forces when inactive or with no obstacles), validation of optional obstacle parameters and `dt`, law-agnostic closing-speed boost from finite-differenced snapshot centers (stronger repulsion/tangential terms when closing than receding), emergency deceleration and pivot-before-drive zero-thrust behavior inside tight clearances, static obstacle avoidance on a straight path with positive clearance and goal arrival, closed-loop factory-agent obstacle avoidance with zero collisions (`min true clearance > 0`), active/inactive masks, logged center history of size `2xMxN` plus thought-vector history of size `2xN` (`nObs x N` for `activeMask`/`d_clear`), and the full default beacon-aided EKF configuration with zero collisions and goal arrival before `t_end`.
 - **`AllocatorTest`, `ControllerTest`, `Robot2DTest`:** mixer round-trip & saturation, angle wrapping & anti-windup, equal/opposite wheel thrust invariants, kinetic energy conservation/dissipation, and legacy schedule simulation.
 

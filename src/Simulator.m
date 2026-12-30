@@ -23,9 +23,9 @@ classdef Simulator < handle
     % When config.ekf.enabled is true, GuidanceController and
     % ThrustThetaController consume the estimated state x_hat; when false they
     % consume x_true. When obstacles are enabled, ObstacleField2D advances every
-    % dt and ONLY its instantaneous snapshot (centers, radii) is passed to
-    % GuidanceController, keeping guidance completely agnostic to the obstacle
-    % motion law.
+    % dt and ONLY its instantaneous snapshot (centers, radii) plus dt is passed
+    % to GuidanceController, keeping guidance completely agnostic to the
+    % obstacle motion law (dt only supports finite-difference closing speed).
     %
     % Logs pose, velocities, EKF estimate x_hat, estimation error e_est,
     % covariance diagonal diag(P), raw IMU measurements, multilateration fixes
@@ -446,7 +446,7 @@ classdef Simulator < handle
                 % High-level command source (consumes x_hat, not x_true)
                 if obj.useGuidance
                     [guidCmd, goalNow, gDiag] = obj.guidance.compute( ...
-                        xFeedback, obj.path, obsSnapshot);
+                        xFeedback, obj.path, obsSnapshot, dt);
                     TCmd = guidCmd(1);
                     thetaCmd = guidCmd(2);
 

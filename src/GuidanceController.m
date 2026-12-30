@@ -20,11 +20,16 @@ classdef GuidanceController < handle
     %        n_i = (p_hat - c_i) / ||p_hat - c_i||
     %      For each obstacle with d_clear,i < influence_dist, add a smooth
     %      repulsive + tangential detour vector to the LOS unit vector. The
+    %      radial repulsion uses a quartic C1 smoothstep that concentrates
+    %      authority near R_eff while vanishing at influence_dist, and its
+    %      radial component is attenuated for obstacles behind the LOS. The
     %      tangent side is locked on first detection to prevent oscillation on
-    %      head-on approaches, and the detour weight uses a C1 smoothstep that
-    %      vanishes at influence_dist so the nominal LOS law is recovered
-    %      exactly once clear. Thrust is tapered modestly when clearance is
-    %      tight to preserve turn authority. Diagnostics expose the exact
+    %      head-on approaches. Optional law-agnostic closing-speed boosting
+    %      finite-differences consecutive snapshot centers over dt to increase
+    %      avoidance weight for rapidly approaching obstacles without any
+    %      knowledge of their motion law. Thrust is strongly tapered inside a
+    %      tight clearance emergency band and multiplied by max(0, cos(e_psi))
+    %      inside a pivot-before-drive band. Diagnostics expose the exact
     %      internal vectors u_los, f_rep_total, f_tan_total, u_blend, plus
     %      activeMask and d_clear for every obstacle, enabling faithful live
     %      guidance visualization and unit verification.
@@ -53,9 +58,14 @@ classdef GuidanceController < handle
         k_ey (1,1) double {mustBeFinite, mustBeNonnegative} = 0.25     % Cross-track thrust scaling gain [1/m]
         useCrossTrackScaling (1,1) logical = false                     % Optional cross-track thrust taper
         robot_radius (1,1) double {mustBeFinite, mustBeNonnegative} = 0.35  % Robot radius [m]
-        safety_margin (1,1) double {mustBeFinite, mustBeNonnegative} = 0.45 % Safety margin [m]
-        influence_dist (1,1) double {mustBeFinite, mustBePositive} = 2.5    % Avoidance influence distance [m]
-        k_rep (1,1) double {mustBeFinite, mustBeNonnegative} = 1.5     % Repulsive/detour gain [-]
+        safety_margin (1,1) double {mustBeFinite, mustBeNonnegative} = 0.60 % Safety margin [m]
+        influence_dist (1,1) double {mustBeFinite, mustBePositive} = 3.5    % Avoidance influence distance [m]
+        k_rep (1,1) double {mustBeFinite, mustBeNonnegative} = 2.5     % Repulsive/detour gain [-]
+        emergency_clearance (1,1) double {mustBeFinite, mustBeNonnegative} = 0.50 % Strong deceleration clearance [m]
+        pivot_clearance (1,1) double {mustBeFinite, mustBeNonnegative} = 0.30     % Pivot-before-drive clearance [m]
+        closing_speed_gain (1,1) double {mustBeFinite, mustBeNonnegative} = 1.0   % Closing-speed weight boost [s/m]
+        max_closing_boost (1,1) double {mustBeFinite, mustBeGreaterThanOrEqual(1.0)} = 3.0 % Closing boost cap [-]
+        radial_behind_factor (1,1) double {mustBeFinite, mustBeGreaterThanOrEqual(0.0), mustBeLessThanOrEqual(1.0)} = 0.20 % Behind-LOS radial attenuation [-]
         debug (1,1) logical = false                                    % Debug logging flag
     end
 
@@ -63,6 +73,8 @@ classdef GuidanceController < handle
         lastArcLength (1,1) double {mustBeFinite, mustBeNonnegative} = 0.0
         hasStarted (1,1) logical = false
         avoidSides (1,:) double = zeros(1, 0)                          % Locked detour side per obstacle
+        prevCenters (2,:) double {mustBeFinite} = zeros(2, 0)          % Previous snapshot centers for finite difference [m]
+        hasPrevCenters (1,1) logical = false                           % True once a snapshot has been seen
     end
 
     methods
@@ -71,7 +83,9 @@ classdef GuidanceController < handle
             % Required fields: L_d [m], T_nom [N], r_goal [m].
             % Optional fields: k_kappa, k_ey, useCrossTrackScaling, debug.
             % Optional second argument obstacle_config supplies robot_radius,
-            % safety_margin, influence_dist, and k_rep (e.g., config.obstacles).
+            % safety_margin, influence_dist, and k_rep (e.g., config.obstacles),
+            % plus optional emergency_clearance, pivot_clearance,
+            % closing_speed_gain, max_closing_boost, and radial_behind_factor.
             arguments
                 config (1,1) struct
                 obstacle_config (1,1) struct = struct()
@@ -126,6 +140,38 @@ classdef GuidanceController < handle
                     obstacle_config.influence_dist, 'influence_dist');
                 obj.k_rep = GuidanceController.validateNonnegativeScalar( ...
                     obstacle_config.k_rep, 'k_rep');
+                if isfield(obstacle_config, 'emergency_clearance')
+                    obj.emergency_clearance = GuidanceController.validateNonnegativeScalar( ...
+                        obstacle_config.emergency_clearance, 'emergency_clearance');
+                end
+                if isfield(obstacle_config, 'pivot_clearance')
+                    obj.pivot_clearance = GuidanceController.validateNonnegativeScalar( ...
+                        obstacle_config.pivot_clearance, 'pivot_clearance');
+                end
+                if isfield(obstacle_config, 'closing_speed_gain')
+                    obj.closing_speed_gain = GuidanceController.validateNonnegativeScalar( ...
+                        obstacle_config.closing_speed_gain, 'closing_speed_gain');
+                end
+                if isfield(obstacle_config, 'max_closing_boost')
+                    rawBoost = obstacle_config.max_closing_boost;
+                    if ~(isnumeric(rawBoost) && isreal(rawBoost) && ...
+                            isscalar(rawBoost) && isfinite(rawBoost) && ...
+                            rawBoost >= 1.0)
+                        error('PIDProject:Guidance:InvalidValue', ...
+                            'Parameter max_closing_boost must be a finite real scalar >= 1.');
+                    end
+                    obj.max_closing_boost = double(rawBoost);
+                end
+                if isfield(obstacle_config, 'radial_behind_factor')
+                    rawBehind = obstacle_config.radial_behind_factor;
+                    if ~(isnumeric(rawBehind) && isreal(rawBehind) && ...
+                            isscalar(rawBehind) && isfinite(rawBehind) && ...
+                            rawBehind >= 0.0 && rawBehind <= 1.0)
+                        error('PIDProject:Guidance:InvalidValue', ...
+                            'Parameter radial_behind_factor must be a finite real scalar in [0, 1].');
+                    end
+                    obj.radial_behind_factor = double(rawBehind);
+                end
             end
 
             if obj.debug
@@ -134,21 +180,43 @@ classdef GuidanceController < handle
             end
         end
 
-        function [cmd, goalReached, diag] = compute(obj, state, path, obstacleSnapshot)
+        function [cmd, goalReached, diag] = compute(obj, state, path, obstacleSnapshot, dt)
             % compute Generates [T_cmd; theta_cmd], goalReached flag, and diagnostics.
             % Optional obstacleSnapshot struct fields:
             %   centers (2xM) instantaneous obstacle centers [m]
             %   radii   (1xM) instantaneous obstacle radii [m]
-            % Only these instantaneous quantities are used; no obstacle motion
-            % model is assumed or accessed.
+            % Optional dt (positive scalar [s]) enables a law-agnostic
+            % finite-difference estimate of obstacle velocity from consecutive
+            % snapshots for closing-speed repulsion boosting. Only snapshot
+            % centers and radii are used; no obstacle motion model is assumed
+            % or accessed.
             arguments
                 obj
                 state (6,1) double {mustBeFinite}
                 path (1,1) SplinePath2D
                 obstacleSnapshot (1,1) struct = struct()
+                dt (1,1) double {mustBeReal} = NaN
+            end
+
+            hasDt = ~isnan(dt);
+            if hasDt && (~isfinite(dt) || dt <= 0)
+                error('PIDProject:Guidance:InvalidTimeStep', ...
+                    'Optional dt must be a finite positive real scalar [s].');
             end
 
             [obsCenters, obsRadii] = obj.parseObstacleSnapshot(obstacleSnapshot);
+            M = numel(obsRadii);
+            obsVelocities = zeros(2, M);
+            if M > 0
+                if hasDt && obj.hasPrevCenters && size(obj.prevCenters, 2) == M
+                    obsVelocities = (obsCenters - obj.prevCenters) / double(dt);
+                end
+                obj.prevCenters = obsCenters;
+                obj.hasPrevCenters = true;
+            else
+                obj.prevCenters = zeros(2, 0);
+                obj.hasPrevCenters = false;
+            end
 
             pos = state(1:2);
             if obj.hasStarted
@@ -210,7 +278,6 @@ classdef GuidanceController < handle
             obstacleMinClearance = Inf;
             obstacleThrustScale = 1.0;
             obstacleHeadingOffset = 0.0;
-            M = numel(obsRadii);
             fRepTotal = zeros(2, 1);
             fTanTotal = zeros(2, 1);
             activeMask = false(1, M);
@@ -243,7 +310,17 @@ classdef GuidanceController < handle
                     if dClear < obj.influence_dist
                         progress = (obj.influence_dist - dClear) / obj.influence_dist;
                         progress = min(max(progress, 0.0), 1.0);
-                        weight = progress^2 * (3.0 - 2.0 * progress);
+                        % Quartic C1 smoothstep: mild far-field influence,
+                        % steep authority concentration near R_eff.
+                        weight = progress^4 * (5.0 - 4.0 * progress);
+
+                        % Law-agnostic closing-speed boost from finite-
+                        % difference obstacle velocity along the outward
+                        % normal (positive when obstacle approaches robot).
+                        closingSpeed = max(0.0, dot(obsVelocities(:, i), n_i));
+                        closingBoost = min(obj.max_closing_boost, ...
+                            1.0 + obj.closing_speed_gain * closingSpeed);
+                        weight = weight * closingBoost;
 
                         activeMask(i) = true;
                         obstacleActive = true;
@@ -269,7 +346,9 @@ classdef GuidanceController < handle
                         frontFactor = 0.5 * (1.0 - dot(n_i, uLos));
                         frontFactor = min(max(frontFactor, 0.0), 1.0);
                         breachFrac = min(max(-dClear / max(rEff, 0.1), 0.0), 1.0);
-                        radialGain = 0.25 + 0.25 * breachFrac;
+                        radialGain = (0.25 + 0.25 * breachFrac) * ...
+                            (obj.radial_behind_factor + ...
+                            (1.0 - obj.radial_behind_factor) * frontFactor);
 
                         fRepTotal = fRepTotal + ...
                             obj.k_rep * weight * radialGain * n_i;
@@ -285,7 +364,20 @@ classdef GuidanceController < handle
                     if hypot(vDes(1), vDes(2)) > 1e-9
                         thetaCmd = atan2(vDes(2), vDes(1));
                     end
-                    obstacleThrustScale = max(0.0, 1.0 - 0.35 * maxWeight);
+                    baseScale = max(0.0, 1.0 - 0.35 * min(maxWeight, 1.0));
+                    emergencyScale = 1.0;
+                    if obstacleMinClearance < obj.emergency_clearance
+                        tightFrac = min(max( ...
+                            (obj.emergency_clearance - obstacleMinClearance) / ...
+                            max(obj.emergency_clearance, 1e-9), 0.0), 1.0);
+                        emergencyScale = max(0.05, 1.0 - 0.95 * tightFrac);
+                    end
+                    if obstacleMinClearance < obj.pivot_clearance
+                        ePsi = atan2(sin(thetaCmd - state(3)), ...
+                            cos(thetaCmd - state(3)));
+                        emergencyScale = emergencyScale * max(0.0, cos(ePsi));
+                    end
+                    obstacleThrustScale = baseScale * emergencyScale;
                     TCmd = TCmd * obstacleThrustScale;
                     obstacleHeadingOffset = atan2(sin(thetaCmd - thetaNom), ...
                         cos(thetaCmd - thetaNom));
@@ -335,6 +427,8 @@ classdef GuidanceController < handle
             obj.lastArcLength = 0.0;
             obj.hasStarted = false;
             obj.avoidSides = zeros(1, 0);
+            obj.prevCenters = zeros(2, 0);
+            obj.hasPrevCenters = false;
         end
     end
 

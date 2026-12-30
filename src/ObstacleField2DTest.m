@@ -2,9 +2,11 @@ classdef ObstacleField2DTest < matlab.unittest.TestCase
     % ObstacleField2DTest Unit tests for circular obstacles and reactive avoidance.
     % Covers static obstacle invariance, constant-speed piecewise-constant
     % back-and-forth motion with strict boundary reversals, snapshot-only API,
-    % validation errors, guidance thought-process vectors, static obstacle
-    % avoidance on a straight path, and closed-loop obstacle avoidance with
-    % static + faster factory-like repetitive moving obstacles.
+    % validation errors, guidance thought-process vectors, closing-speed boost
+    % and emergency pivot-before-drive deceleration, static obstacle avoidance
+    % on a straight path, and closed-loop obstacle avoidance with static +
+    % faster factory-like repetitive moving obstacles (both nominal truth
+    % feedback and the full default beacon-aided EKF configuration).
 
     methods (Test)
         function testStaticObstacleStaysAtExactInitialCenter(testCase)
@@ -152,12 +154,33 @@ classdef ObstacleField2DTest < matlab.unittest.TestCase
             testCase.verifyFalse(isCol);
             testCase.verifyEqual(clearance, Inf);
 
-            % Invalid obstacle snapshot passed to GuidanceController
+            % Guidance obstacle optional parameter validation
             path = SplinePath2D([0.0, 0.0; 10.0, 0.0], 0.05, false);
+            badObsCfg = baseCfg;
+            badObsCfg.closing_speed_gain = -0.1;
+            testCase.verifyError(@() GuidanceController( ...
+                testCase.makeGuidanceConfig(), badObsCfg), ...
+                'PIDProject:Guidance:InvalidValue');
+            badObsCfg = baseCfg;
+            badObsCfg.max_closing_boost = 0.5;
+            testCase.verifyError(@() GuidanceController( ...
+                testCase.makeGuidanceConfig(), badObsCfg), ...
+                'PIDProject:Guidance:InvalidValue');
+            badObsCfg = baseCfg;
+            badObsCfg.radial_behind_factor = 1.5;
+            testCase.verifyError(@() GuidanceController( ...
+                testCase.makeGuidanceConfig(), badObsCfg), ...
+                'PIDProject:Guidance:InvalidValue');
+
+            % Invalid obstacle snapshot and optional time step
             guidance = GuidanceController(testCase.makeGuidanceConfig(), baseCfg);
             badSnap = struct('centers', zeros(2, 2), 'radii', [1.0, 1.0, 1.0]);
             testCase.verifyError(@() guidance.compute(zeros(6, 1), path, badSnap), ...
                 'PIDProject:Guidance:InvalidObstacleSnapshot');
+            validSnap = struct('centers', zeros(2, 0), 'radii', zeros(1, 0));
+            testCase.verifyError(@() guidance.compute( ...
+                zeros(6, 1), path, validSnap, 0.0), ...
+                'PIDProject:Guidance:InvalidTimeStep');
         end
 
         function testGuidanceThoughtProcessDiagnostics(testCase)
@@ -226,6 +249,66 @@ classdef ObstacleField2DTest < matlab.unittest.TestCase
             testCase.verifyEqual(diagNone.f_tan_total, [0.0; 0.0]);
             testCase.verifyEqual(diagNone.u_blend, ...
                 [cos(cmdNone(2)); sin(cmdNone(2))], 'AbsTol', 1e-12);
+        end
+
+        function testClosingSpeedBoostUsesOnlySnapshotCenters(testCase)
+            path = SplinePath2D([0.0, 0.0; 10.0, 0.0], 0.05, false);
+            obs = testCase.makeObstacle([3.0; 0.0], 0.4, 0.0, [1.0; 0.0], 1.0, 1.0);
+            obsCfg = testCase.makeConfig(obs);
+            state = [1.0; 0.0; 0.0; 0.0; 0.0; 0.0];
+            dt = 0.1;
+
+            guidClosing = GuidanceController(testCase.makeGuidanceConfig(), obsCfg);
+            guidReceding = GuidanceController(testCase.makeGuidanceConfig(), obsCfg);
+
+            % Seed previous centers so the second call estimates opposite
+            % obstacle velocities from snapshot centers only.
+            guidClosing.compute(state, path, ...
+                struct('centers', [3.1; 0.0], 'radii', 0.4), dt);
+            guidReceding.compute(state, path, ...
+                struct('centers', [2.9; 0.0], 'radii', 0.4), dt);
+
+            snapNow = struct('centers', [3.0; 0.0], 'radii', 0.4);
+            [~, ~, diagClosing] = guidClosing.compute(state, path, snapNow, dt);
+            [~, ~, diagReceding] = guidReceding.compute(state, path, snapNow, dt);
+
+            testCase.verifyTrue(diagClosing.activeMask(1));
+            testCase.verifyEqual(diagClosing.d_clear, diagReceding.d_clear, ...
+                'AbsTol', 1e-12);
+            testCase.verifyGreaterThan(norm(diagClosing.f_rep_total), ...
+                1.5 * norm(diagReceding.f_rep_total));
+            testCase.verifyGreaterThan(norm(diagClosing.f_tan_total), ...
+                1.5 * norm(diagReceding.f_tan_total));
+        end
+
+        function testEmergencyDecelerationAndPivotBeforeDrive(testCase)
+            path = SplinePath2D([0.0, 0.0; 10.0, 0.0], 0.05, false);
+            obs = testCase.makeObstacle([2.4; 0.0], 0.4, 0.0, [1.0; 0.0], 1.0, 1.0);
+            obsCfg = testCase.makeConfig(obs);
+            state = [1.0; 0.0; 0.0; 0.0; 0.0; 0.0];
+            snap = struct('centers', [2.4; 0.0], 'radii', 0.4);
+
+            guid = GuidanceController(testCase.makeGuidanceConfig(), obsCfg);
+            [cmdTight, ~, diagTight] = guid.compute(state, path, snap);
+
+            % d_clear = 1.4 - (0.4 + 0.35 + 0.45) = 0.20 m, inside both the
+            % 0.50 m emergency band and 0.30 m pivot-before-drive band.
+            testCase.verifyEqual(diagTight.d_clear(1), 0.20, 'AbsTol', 1e-12);
+            testCase.verifyLessThan(cmdTight(1), 0.5 * testCase.makeGuidanceConfig().T_nom);
+
+            % Compare with a farther obstacle (same direction) where there is no
+            % emergency braking active.
+            snapFar = struct('centers', [3.2; 0.0], 'radii', 0.4);
+            [cmdFar, ~, ~] = guid.compute(state, path, snapFar);
+            testCase.verifyGreaterThan(cmdFar(1), cmdTight(1));
+
+            % If robot heading is opposite the commanded pivot direction inside
+            % pivot_clearance, T_cmd is forced to zero (turn in place first).
+            thetaCmd = atan2(diagTight.u_blend(2), diagTight.u_blend(1));
+            stateOpp = state;
+            stateOpp(3) = thetaCmd + pi;
+            [cmdPivot, ~, ~] = guid.compute(stateOpp, path, snap);
+            testCase.verifyEqual(cmdPivot(1), 0.0, 'AbsTol', 1e-12);
         end
 
         function testGuidanceAvoidsStaticObstacleOnStraightPath(testCase)
@@ -298,6 +381,23 @@ classdef ObstacleField2DTest < matlab.unittest.TestCase
             testCase.verifyGreaterThan( ...
                 norm(hist.obstacleCenters(:, 2, end) - hist.obstacleCenters(:, 2, 1), 'fro'), ...
                 0.1);
+        end
+
+        function testDefaultClosedLoopWithBeaconAidedEKFZeroCollisions(testCase)
+            config = init_robot_params();
+            config.debug = false;
+            config.terminal.plot = false;
+            config.animation.enabled = false;
+            config.obstacles.enabled = true;
+
+            % Full default configuration: noisy IMU, beacon-aided EKF,
+            % localization fixes, all three default obstacles, Figure 15 off.
+            hist = testCase.runObstacleClosedLoop(config);
+
+            testCase.verifyTrue(hist.goalReached(end));
+            testCase.verifyFalse(any(hist.collision));
+            testCase.verifyGreaterThan(min(hist.minClearance), 0.0);
+            testCase.verifyLessThan(hist.t(end), config.sim.t_end);
         end
     end
 

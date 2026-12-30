@@ -42,9 +42,9 @@ classdef ObstacleField2D < handle
     properties (SetAccess = private)
         enabled (1,1) logical = true                                  % Active obstacle toggle
         robotRadius (1,1) double {mustBeFinite, mustBeNonnegative} = 0.35  % Robot radius [m]
-        safetyMargin (1,1) double {mustBeFinite, mustBeNonnegative} = 0.45 % Safety margin [m]
-        influenceDist (1,1) double {mustBeFinite, mustBePositive} = 2.5    % Influence distance [m]
-        kRep (1,1) double {mustBeFinite, mustBeNonnegative} = 1.5     % Repulsive/detour gain [-]
+        safetyMargin (1,1) double {mustBeFinite, mustBeNonnegative} = 0.60 % Safety margin [m]
+        influenceDist (1,1) double {mustBeFinite, mustBePositive} = 3.5    % Influence distance [m]
+        kRep (1,1) double {mustBeFinite, mustBeNonnegative} = 2.5     % Repulsive/detour gain [-]
         debug (1,1) logical = false                                   % Debug logging flag
     end
 
