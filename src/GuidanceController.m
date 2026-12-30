@@ -13,6 +13,18 @@ classdef GuidanceController < handle
     %        T_cmd = T_nom * (1 / (1 + k_kappa * kappa_eff)) * f_ey * f_goal
     %      where f_goal tapers linearly from 1 at d_goal = r_goal to 0 at
     %      d_goal = 0 once near the end of the path.
+    %   5. Law-agnostic reactive obstacle avoidance (when an obstacle snapshot
+    %      with centers (2xM) and radii (1xM) is supplied):
+    %        R_eff,i = r_i + robot_radius + safety_margin
+    %        d_clear,i = ||p_hat - c_i|| - R_eff,i
+    %        n_i = (p_hat - c_i) / ||p_hat - c_i||
+    %      For each obstacle with d_clear,i < influence_dist, add a smooth
+    %      repulsive + tangential detour vector to the LOS unit vector. The
+    %      tangent side is locked on first detection to prevent oscillation on
+    %      head-on approaches, and the detour weight uses a C1 smoothstep that
+    %      vanishes at influence_dist so the nominal LOS law is recovered
+    %      exactly once clear. Thrust is tapered modestly when clearance is
+    %      tight to preserve turn authority.
     %
     % References:
     %   Fossen, T. I. (2011). Handbook of Marine Craft Hydrodynamics and
@@ -23,6 +35,12 @@ classdef GuidanceController < handle
     %       Tracking Algorithm. CMU-RI-TR-92-01, Carnegie Mellon University.
     %   Siegwart, R., Nourbakhsh, I. R., & Scaramuzza, D. (2011).
     %       Introduction to Autonomous Mobile Robots (2nd ed.). MIT Press.
+    %   Khatib, O. (1986). Real-Time Obstacle Avoidance for Manipulators and
+    %       Mobile Robots. The International Journal of Robotics Research,
+    %       5(1), 90-98.
+    %   Borenstein, J., & Koren, Y. (1991). The Vector Field Histogram--Fast
+    %       Obstacle Avoidance for Mobile Robots. IEEE Transactions on Robotics
+    %       and Automation, 7(3), 278-288.
 
     properties (Access = public)
         L_d (1,1) double {mustBeFinite, mustBePositive} = 1.2          % Look-ahead distance [m]
@@ -31,21 +49,29 @@ classdef GuidanceController < handle
         k_kappa (1,1) double {mustBeFinite, mustBeNonnegative} = 1.5   % Curvature slowdown gain [m]
         k_ey (1,1) double {mustBeFinite, mustBeNonnegative} = 0.25     % Cross-track thrust scaling gain [1/m]
         useCrossTrackScaling (1,1) logical = false                     % Optional cross-track thrust taper
+        robot_radius (1,1) double {mustBeFinite, mustBeNonnegative} = 0.35  % Robot radius [m]
+        safety_margin (1,1) double {mustBeFinite, mustBeNonnegative} = 0.45 % Safety margin [m]
+        influence_dist (1,1) double {mustBeFinite, mustBePositive} = 2.5    % Avoidance influence distance [m]
+        k_rep (1,1) double {mustBeFinite, mustBeNonnegative} = 1.5     % Repulsive/detour gain [-]
         debug (1,1) logical = false                                    % Debug logging flag
     end
 
     properties (Access = private)
         lastArcLength (1,1) double {mustBeFinite, mustBeNonnegative} = 0.0
         hasStarted (1,1) logical = false
+        avoidSides (1,:) double = zeros(1, 0)                          % Locked detour side per obstacle
     end
 
     methods
-        function obj = GuidanceController(config)
+        function obj = GuidanceController(config, obstacle_config)
             % GuidanceController Constructor.
             % Required fields: L_d [m], T_nom [N], r_goal [m].
             % Optional fields: k_kappa, k_ey, useCrossTrackScaling, debug.
+            % Optional second argument obstacle_config supplies robot_radius,
+            % safety_margin, influence_dist, and k_rep (e.g., config.obstacles).
             arguments
                 config (1,1) struct
+                obstacle_config (1,1) struct = struct()
             end
 
             requiredFields = {'L_d', 'T_nom', 'r_goal'};
@@ -79,19 +105,47 @@ classdef GuidanceController < handle
                 obj.debug = logical(config.debug);
             end
 
+            if ~isempty(fieldnames(obstacle_config))
+                requiredObsFields = {'robot_radius', 'safety_margin', ...
+                    'influence_dist', 'k_rep'};
+                for i = 1:numel(requiredObsFields)
+                    if ~isfield(obstacle_config, requiredObsFields{i})
+                        error('PIDProject:Guidance:MissingObstacleConfig', ...
+                            'Obstacle config struct is missing required field: %s', ...
+                            requiredObsFields{i});
+                    end
+                end
+                obj.robot_radius = GuidanceController.validateNonnegativeScalar( ...
+                    obstacle_config.robot_radius, 'robot_radius');
+                obj.safety_margin = GuidanceController.validateNonnegativeScalar( ...
+                    obstacle_config.safety_margin, 'safety_margin');
+                obj.influence_dist = GuidanceController.validatePositiveScalar( ...
+                    obstacle_config.influence_dist, 'influence_dist');
+                obj.k_rep = GuidanceController.validateNonnegativeScalar( ...
+                    obstacle_config.k_rep, 'k_rep');
+            end
+
             if obj.debug
                 fprintf('[GuidanceController] Initialized: L_d=%.2f m, T_nom=%.2f N, r_goal=%.2f m, k_kappa=%.2f\n', ...
                     obj.L_d, obj.T_nom, obj.r_goal, obj.k_kappa);
             end
         end
 
-        function [cmd, goalReached, diag] = compute(obj, state, path)
+        function [cmd, goalReached, diag] = compute(obj, state, path, obstacleSnapshot)
             % compute Generates [T_cmd; theta_cmd], goalReached flag, and diagnostics.
+            % Optional obstacleSnapshot struct fields:
+            %   centers (2xM) instantaneous obstacle centers [m]
+            %   radii   (1xM) instantaneous obstacle radii [m]
+            % Only these instantaneous quantities are used; no obstacle motion
+            % model is assumed or accessed.
             arguments
                 obj
                 state (6,1) double {mustBeFinite}
                 path (1,1) SplinePath2D
+                obstacleSnapshot (1,1) struct = struct()
             end
+
+            [obsCenters, obsRadii] = obj.parseObstacleSnapshot(obstacleSnapshot);
 
             pos = state(1:2);
             if obj.hasStarted
@@ -118,6 +172,8 @@ classdef GuidanceController < handle
             else
                 thetaCmd = thetaLa;
             end
+            thetaNom = thetaCmd;
+            uLos = [cos(thetaNom); sin(thetaNom)];
 
             % Distance to final waypoint and remaining arc length
             pGoal = path.evaluate(path.totalLength);
@@ -146,6 +202,83 @@ classdef GuidanceController < handle
             TCmd = obj.T_nom * curvScale * eyScale * goalScale;
             goalReached = (dGoal <= obj.r_goal) && nearEnd;
 
+            % Law-agnostic reactive obstacle avoidance using instantaneous geometry
+            obstacleActive = false;
+            obstacleMinClearance = Inf;
+            obstacleThrustScale = 1.0;
+            obstacleHeadingOffset = 0.0;
+            if ~isempty(obsRadii) && obj.k_rep > 0
+                M = numel(obsRadii);
+                if numel(obj.avoidSides) < M
+                    obj.avoidSides = [obj.avoidSides, zeros(1, M - numel(obj.avoidSides))];
+                elseif numel(obj.avoidSides) > M
+                    obj.avoidSides = obj.avoidSides(1:M);
+                end
+
+                vDes = uLos;
+                maxWeight = 0.0;
+                for i = 1:M
+                    c_i = obsCenters(:, i);
+                    offset = pos - c_i;
+                    dist = hypot(offset(1), offset(2));
+                    rEff = obsRadii(i) + obj.robot_radius + obj.safety_margin;
+
+                    if dist <= 1e-9
+                        n_i = -uLos;
+                        dist = 0.0;
+                    else
+                        n_i = offset / dist;
+                    end
+                    dClear = dist - rEff;
+
+                    if dClear < obj.influence_dist
+                        progress = (obj.influence_dist - dClear) / obj.influence_dist;
+                        progress = min(max(progress, 0.0), 1.0);
+                        weight = progress^2 * (3.0 - 2.0 * progress);
+
+                        obstacleActive = true;
+                        obstacleMinClearance = min(obstacleMinClearance, dClear);
+                        maxWeight = max(maxWeight, weight);
+
+                        perp = [-n_i(2); n_i(1)];
+                        proj = dot(perp, uLos);
+                        if obj.avoidSides(i) == 0
+                            if abs(proj) > 1e-3
+                                side = sign(proj);
+                            else
+                                side = 1.0;
+                            end
+                            obj.avoidSides(i) = side;
+                        else
+                            side = obj.avoidSides(i);
+                        end
+                        tangent = side * perp;
+
+                        % Fade tangential detour once the obstacle is behind the
+                        % LOS direction so the robot smoothly rejoins the path.
+                        frontFactor = 0.5 * (1.0 - dot(n_i, uLos));
+                        frontFactor = min(max(frontFactor, 0.0), 1.0);
+                        breachFrac = min(max(-dClear / max(rEff, 0.1), 0.0), 1.0);
+                        radialGain = 0.25 + 0.25 * breachFrac;
+
+                        vDes = vDes + obj.k_rep * weight * ...
+                            (frontFactor * tangent + radialGain * n_i);
+                    else
+                        obj.avoidSides(i) = 0.0;
+                    end
+                end
+
+                if obstacleActive
+                    if hypot(vDes(1), vDes(2)) > 1e-9
+                        thetaCmd = atan2(vDes(2), vDes(1));
+                    end
+                    obstacleThrustScale = max(0.0, 1.0 - 0.35 * maxWeight);
+                    TCmd = TCmd * obstacleThrustScale;
+                    obstacleHeadingOffset = atan2(sin(thetaCmd - thetaNom), ...
+                        cos(thetaCmd - thetaNom));
+                end
+            end
+
             cmd = [TCmd; thetaCmd];
             diag = struct( ...
                 'p_closest', pClosest, ...
@@ -158,21 +291,56 @@ classdef GuidanceController < handle
                 'kappa_la', kappaLa, ...
                 'd_goal', dGoal, ...
                 'curv_scale', curvScale, ...
-                'goal_scale', goalScale);
+                'goal_scale', goalScale, ...
+                'obstacle_active', obstacleActive, ...
+                'obstacle_min_clearance', obstacleMinClearance, ...
+                'obstacle_thrust_scale', obstacleThrustScale, ...
+                'obstacle_heading_offset', obstacleHeadingOffset);
 
             if obj.debug
                 fprintf('[GuidanceController] s=%.2f/%.2f m, e_y=%.3f m, T=%.2f N, theta=%.1f deg, goal=%d\n', ...
                     sClosest, path.totalLength, eY, TCmd, rad2deg(thetaCmd), goalReached);
+                if obstacleActive
+                    fprintf('[GuidanceController] Obstacle avoidance active: min inflated clearance=%.3f m, thrust scale=%.2f\n', ...
+                        obstacleMinClearance, obstacleThrustScale);
+                end
             end
         end
 
         function reset(obj)
-            % reset Resets internal arc-length projection hint state.
+            % reset Resets internal arc-length projection hint and avoidance memory.
             arguments
                 obj
             end
             obj.lastArcLength = 0.0;
             obj.hasStarted = false;
+            obj.avoidSides = zeros(1, 0);
+        end
+    end
+
+    methods (Access = private)
+        function [centers, radii] = parseObstacleSnapshot(~, snapshot)
+            centers = zeros(2, 0);
+            radii = zeros(1, 0);
+            if isempty(fieldnames(snapshot))
+                return;
+            end
+            if ~isfield(snapshot, 'centers') || ~isfield(snapshot, 'radii')
+                error('PIDProject:Guidance:InvalidObstacleSnapshot', ...
+                    'Obstacle snapshot must contain centers (2xM) and radii (1xM) fields.');
+            end
+            c = snapshot.centers;
+            r = snapshot.radii;
+            validCenters = isnumeric(c) && isreal(c) && ndims(c) == 2 && ...
+                size(c, 1) == 2 && all(isfinite(c(:)));
+            validRadii = isnumeric(r) && isreal(r) && ndims(r) == 2 && ...
+                size(r, 1) == 1 && all(isfinite(r(:))) && all(r(:) >= 0);
+            if ~(validCenters && validRadii && size(c, 2) == numel(r))
+                error('PIDProject:Guidance:InvalidObstacleSnapshot', ...
+                    'Obstacle snapshot requires finite centers (2xM) and non-negative radii (1xM) with matching M.');
+            end
+            centers = double(c);
+            radii = double(r);
         end
     end
 

@@ -121,7 +121,33 @@ function config = init_robot_params()
     config.beacons.seed = 101;                        % Deterministic RNG seed (integer)
     config.beacons.debug = false;                     % Per-measurement beacon logging flag
 
+    % Static and Slowly Moving Circular Obstacles (Reactive Avoidance)
+    % Each list entry defines a circular obstacle with fields:
+    %   center           [x_c; y_c] initial center [m] (2x1)
+    %   radius           > 0 circle radius [m]
+    %   speed            >= 0 constant speed magnitude [m/s] (0 = static)
+    %   direction        fixed line-of-motion vector (normalized internally, 2x1)
+    %   travel_half_span distance from initial center before reversing [m] (> 0)
+    %   initial_sign     +1 or -1 initial direction sign along direction
+    % Motion law lives strictly inside ObstacleField2D; GuidanceController sees
+    % only the instantaneous snapshot of centers and radii (law-agnostic).
+    config.obstacles.enabled = true;           % Enable obstacle avoidance
+    config.obstacles.robot_radius = 0.35;      % Robot radius [m]
+    config.obstacles.safety_margin = 0.45;     % Additional safety margin [m]
+    config.obstacles.influence_dist = 2.5;     % Repulsion/steering range beyond R_eff [m]
+    config.obstacles.k_rep = 1.5;              % Repulsive/detour gain [-]
+    config.obstacles.debug = false;            % Per-step obstacle logging flag
+    config.obstacles.list = struct( ...
+        'center', {[8.0; 2.5], [12.0; 6.5], [20.0; 2.0]}, ...
+        'radius', {0.50, 0.45, 0.45}, ...
+        'speed', {0.0, 0.4, 0.5}, ...
+        'direction', {[1.0; 0.0], [-1.0; 1.0], [0.0; 1.0]}, ...
+        'travel_half_span', {1.0, 1.8, 1.5}, ...
+        'initial_sign', {1.0, 1.0, 1.0});
+    % Default list: 1 static obstacle directly on the spline (waypoint [8; 2.5])
+    % and 2 slowly moving obstacles crossing the S-curve laterally at 0.4-0.5 m/s.
+
     % Global Debug and Visualization Flags
     config.debug = true;               % High-level simulation progress logging
-    config.terminal.plot = true;       % Enable 12 dedicated post-simulation diagnostic figures
+    config.terminal.plot = true;       % Enable 14 dedicated post-simulation diagnostic figures
 end

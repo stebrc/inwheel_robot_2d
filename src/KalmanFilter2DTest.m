@@ -159,6 +159,7 @@ classdef KalmanFilter2DTest < matlab.unittest.TestCase
             config.sim.t_end = 2.0;
             config.ekf.enabled = true;
             config.beacons.enabled = false; % isolate IMU-only EKF covariance growth
+            config.obstacles.enabled = false; % isolate EKF covariance telemetry
 
             path = SplinePath2D(config.path.waypoints, config.path.ds, false);
             guidance = GuidanceController(config.guidance);

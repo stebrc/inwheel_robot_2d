@@ -22,16 +22,20 @@ classdef Simulator < handle
     % is false, the EKF is IMU-only dead reckoning and its estimate drifts.
     % When config.ekf.enabled is true, GuidanceController and
     % ThrustThetaController consume the estimated state x_hat; when false they
-    % consume x_true.
+    % consume x_true. When obstacles are enabled, ObstacleField2D advances every
+    % dt and ONLY its instantaneous snapshot (centers, radii) is passed to
+    % GuidanceController, keeping guidance completely agnostic to the obstacle
+    % motion law.
     %
     % Logs pose, velocities, EKF estimate x_hat, estimation error e_est,
     % covariance diagonal diag(P), raw IMU measurements, multilateration fixes
-    % p_ml, propagated covariance diag(R_pos), and position innovations, plus
-    % commands, course angle (chi), sideslip angle (beta), path tangent angle
-    % (theta_p), cross-track error (e_y), heading error (e_psi), arc-length
-    % progress, look-ahead targets, signed curvature (kappa), wrenches, wheel
-    % thrusts, and kinetic energy. Generates 12 dedicated standalone diagnostic
-    % figures gated behind config.terminal.plot.
+    % p_ml, propagated covariance diag(R_pos), position innovations, obstacle
+    % center history (2xMxN), minimum true obstacle clearance [m], and
+    % collision flags, plus commands, course angle (chi), sideslip angle (beta),
+    % path tangent angle (theta_p), cross-track error (e_y), heading error
+    % (e_psi), arc-length progress, look-ahead targets, signed curvature
+    % (kappa), wrenches, wheel thrusts, and kinetic energy. Generates 14
+    % dedicated standalone diagnostic figures gated behind config.terminal.plot.
     %
     % References:
     %   Fossen, T. I. (2021). Handbook of Marine Craft Hydrodynamics and
@@ -44,6 +48,9 @@ classdef Simulator < handle
     %       Tracking Algorithm. CMU-RI-TR-92-01, Carnegie Mellon University.
     %   Siegwart, R., Nourbakhsh, I. R., & Scaramuzza, D. (2011).
     %       Introduction to Autonomous Mobile Robots (2nd ed.). MIT Press.
+    %   Khatib, O. (1986). Real-Time Obstacle Avoidance for Manipulators and
+    %       Mobile Robots. The International Journal of Robotics Research,
+    %       5(1), 90-98.
 
     properties (Access = private)
         config struct = struct()
@@ -56,16 +63,18 @@ classdef Simulator < handle
         ekf KalmanFilter2D = KalmanFilter2D.empty(0, 0)
         beacons RangeBearingSensor2D = RangeBearingSensor2D.empty(0, 0)
         mlEstimator MultilaterationEstimator = MultilaterationEstimator.empty(0, 0)
+        obstacles ObstacleField2D = ObstacleField2D.empty(0, 0)
         useGuidance (1,1) logical = false
         hasIMU (1,1) logical = false
         hasEKF (1,1) logical = false
         hasBeacons (1,1) logical = false
+        hasObstacles (1,1) logical = false
         stepsPerBeaconUpdate (1,1) double {mustBeFinite, mustBePositive, mustBeInteger} = 1
         history struct = struct()
     end
 
     methods
-        function obj = Simulator(config, robot, allocator, controller, path, guidance, imu, ekf, beacons, mlEstimator)
+        function obj = Simulator(config, robot, allocator, controller, path, guidance, imu, ekf, beacons, mlEstimator, obstacles)
             % Simulator Constructor.
             % Optional arguments path (SplinePath2D) and guidance (GuidanceController)
             % enable closed-loop spline path following when both are supplied.
@@ -74,6 +83,9 @@ classdef Simulator < handle
             % Optional arguments beacons (RangeBearingSensor2D) and mlEstimator
             % (MultilaterationEstimator) enable beacon-aided global position
             % updates when both are supplied and config.beacons.enabled is true.
+            % Optional argument obstacles (ObstacleField2D) enables obstacle
+            % avoidance; when omitted it is instantiated automatically from
+            % config.obstacles when config.obstacles.enabled is true.
             arguments
                 config (1,1) struct
                 robot (1,1) InWheelRobot2D
@@ -85,6 +97,7 @@ classdef Simulator < handle
                 ekf KalmanFilter2D = KalmanFilter2D.empty(0, 0)
                 beacons RangeBearingSensor2D = RangeBearingSensor2D.empty(0, 0)
                 mlEstimator MultilaterationEstimator = MultilaterationEstimator.empty(0, 0)
+                obstacles ObstacleField2D = ObstacleField2D.empty(0, 0)
             end
 
             hasPath = ~isempty(path);
@@ -153,6 +166,24 @@ classdef Simulator < handle
                 end
             end
 
+            hasObstacleArg = ~isempty(obstacles);
+            if hasObstacleArg
+                if ~isscalar(obstacles)
+                    error('PIDProject:Simulator:InvalidObstacleConfig', ...
+                        'obstacles must be a scalar ObstacleField2D object.');
+                end
+                obj.obstacles = obstacles;
+                obj.hasObstacles = true;
+            else
+                cfgHasObstacles = isfield(config, 'obstacles') && isstruct(config.obstacles);
+                cfgObstaclesEnabled = cfgHasObstacles && ...
+                    isfield(config.obstacles, 'enabled') && logical(config.obstacles.enabled);
+                if cfgObstaclesEnabled
+                    obj.obstacles = ObstacleField2D(config.obstacles);
+                    obj.hasObstacles = true;
+                end
+            end
+
             if ~isfield(config, 'sim') || ~isstruct(config.sim) || ...
                     ~isfield(config.sim, 'dt') || ~isfield(config.sim, 't_end')
                 error('PIDProject:Simulator:MissingConfig', ...
@@ -207,6 +238,11 @@ classdef Simulator < handle
 
             % Pre-allocate simulation history buffers
             nSteps = floor(tEnd / dt + 1e-12) + 1;
+            nObstacles = 0;
+            if obj.hasObstacles
+                obstacleSnapshot0 = obj.obstacles.getSnapshot();
+                nObstacles = size(obstacleSnapshot0.centers, 2);
+            end
             obj.history = struct( ...
                 't', zeros(nSteps, 1), ...
                 'state', zeros(6, nSteps), ...
@@ -221,6 +257,9 @@ classdef Simulator < handle
                 'mlCovariance', nan(4, nSteps), ...
                 'mlCovarianceDiag', nan(2, nSteps), ...
                 'mlInnovation', nan(2, nSteps), ...
+                'obstacleCenters', zeros(2, nObstacles, nSteps), ...
+                'minClearance', Inf(nSteps, 1), ...
+                'collision', false(nSteps, 1), ...
                 'T_ref', zeros(nSteps, 1), ...
                 'theta_ref', zeros(nSteps, 1), ...
                 'T_cmd', zeros(nSteps, 1), ...
@@ -282,6 +321,9 @@ classdef Simulator < handle
             if obj.hasBeacons
                 obj.beacons.reset();
             end
+            if obj.hasObstacles
+                obj.obstacles.reset();
+            end
 
             beaconActive = obj.beaconUpdatesEnabled();
             recordedSteps = 0;
@@ -292,6 +334,20 @@ classdef Simulator < handle
                 t = (stepIdx - 1) * dt;
                 xTrue = obj.robot.state;
                 energy = obj.robot.computeKineticEnergy();
+
+                % Obstacle snapshot at current time t (pre-advance); log true
+                % minimum clearance and collision flag using x_true only.
+                obsSnapshot = struct('centers', zeros(2, 0), 'radii', zeros(1, 0));
+                if obj.hasObstacles
+                    obsSnapshot = obj.obstacles.getSnapshot();
+                    if ~isempty(obsSnapshot.radii)
+                        [obsCollision, obsClearance] = obj.obstacles.checkCollision( ...
+                            xTrue(1:2), obj.obstacles.robotRadius);
+                        obj.history.obstacleCenters(:, :, stepIdx) = obsSnapshot.centers;
+                        obj.history.minClearance(stepIdx) = obsClearance;
+                        obj.history.collision(stepIdx) = obsCollision;
+                    end
+                end
 
                 % Aligned estimate/covariance at current time t (pre-advance)
                 xHatLog = xTrue;
@@ -365,7 +421,8 @@ classdef Simulator < handle
 
                 % High-level command source (consumes x_hat, not x_true)
                 if obj.useGuidance
-                    [guidCmd, goalNow, gDiag] = obj.guidance.compute(xFeedback, obj.path);
+                    [guidCmd, goalNow, gDiag] = obj.guidance.compute( ...
+                        xFeedback, obj.path, obsSnapshot);
                     TCmd = guidCmd(1);
                     thetaCmd = guidCmd(2);
 
@@ -428,6 +485,9 @@ classdef Simulator < handle
 
                 % 4) Integrate planar rigid-body dynamics with true thrusts
                 obj.robot.step(wheelThrusts, dt);
+                if obj.hasObstacles
+                    obj.obstacles.advance(dt);
+                end
                 wheelThrustsPrev = wheelThrusts;
             end
 
@@ -470,6 +530,10 @@ classdef Simulator < handle
                             nnz(obj.history.beaconUpdate), numel(fixIdx), mean(errMl));
                     end
                 end
+                if obj.hasObstacles && any(isfinite(obj.history.minClearance))
+                    fprintf('[Simulator] Obstacles: min clearance=%.3f m, collision steps=%d/%d\n', ...
+                        min(obj.history.minClearance), nnz(obj.history.collision), recordedSteps);
+                end
             end
 
             if isfield(obj.config, 'terminal') && isstruct(obj.config.terminal) && ...
@@ -493,7 +557,9 @@ classdef Simulator < handle
             for i = 1:numel(fields)
                 name = fields{i};
                 data = obj.history.(name);
-                if size(data, 2) == 1
+                if ndims(data) == 3
+                    obj.history.(name) = data(:, :, 1:nKeep);
+                elseif size(data, 2) == 1
                     obj.history.(name) = data(1:nKeep, 1);
                 else
                     obj.history.(name) = data(:, 1:nKeep);
@@ -509,7 +575,7 @@ classdef Simulator < handle
         end
 
         function plotDiagnosticFigures(obj)
-            % plotDiagnosticFigures Generates 12 dedicated standalone figures.
+            % plotDiagnosticFigures Generates 14 dedicated standalone figures.
             obj.plotFigure1TrajectoryAndVectors();
             obj.plotFigure2AngleTracking();
             if obj.useGuidance
@@ -528,6 +594,10 @@ classdef Simulator < handle
                     any(~isnan(obj.history.mlPosition(1, :)))
                 obj.plotFigure11BeaconGeometryAndFixes();
                 obj.plotFigure12MultilaterationErrorVsEKF();
+            end
+            if obj.hasObstacles && size(obj.history.obstacleCenters, 2) > 0
+                obj.plotFigure13ObstacleAvoidance();
+                obj.plotFigure14MinimumClearance();
             end
         end
 
@@ -955,6 +1025,149 @@ classdef Simulator < handle
             xlabel('Time [s]');
             ylabel('Position Error / Bound [m]');
             title('Multilateration Error vs. Propagated Covariance Bound & EKF Position Error');
+            legend('Location', 'best');
+        end
+
+        function plotFigure13ObstacleAvoidance(obj)
+            % Figure 13: 2D XY obstacle avoidance with initial/final obstacles,
+            % travel segments, inflated safety rings, and collision-free marker.
+            Simulator.createFigure('Fig 13: 2D XY Obstacle Avoidance Trajectory', 13);
+            hold on;
+
+            if obj.useGuidance
+                samples = obj.path.getSampledPath();
+                wps = obj.path.waypoints;
+                plot(samples.points(1, :), samples.points(2, :), 'k--', ...
+                    'LineWidth', 1.4, 'DisplayName', 'Spline Path');
+                plot(wps(:, 1), wps(:, 2), 'ko', 'MarkerSize', 6, ...
+                    'MarkerFaceColor', [0.95, 0.80, 0.20], 'DisplayName', 'Waypoints');
+            end
+
+            xTrue = obj.history.state(1, :);
+            yTrue = obj.history.state(2, :);
+            xHat = obj.history.x_hat(1, :);
+            yHat = obj.history.x_hat(2, :);
+            plot(xTrue, yTrue, 'b-', 'LineWidth', 1.9, ...
+                'DisplayName', 'True trajectory x_{true}(t)');
+            plot(xHat, yHat, 'r--', 'LineWidth', 1.5, ...
+                'DisplayName', 'Estimated trajectory x_{hat}(t)');
+
+            snap = obj.obstacles.getSnapshot();
+            radii = snap.radii;
+            finalCenters = snap.centers;
+            initialCenters = obj.history.obstacleCenters(:, :, 1);
+            segments = obj.obstacles.getTravelSegments();
+            phi = linspace(0.0, 2.0 * pi, 80);
+
+            firstTravel = true;
+            firstInit = true;
+            firstFinal = true;
+            firstInflated = true;
+            for i = 1:numel(radii)
+                if segments.isMoving(i)
+                    if firstTravel
+                        plot([segments.startPoints(1, i), segments.endPoints(1, i)], ...
+                            [segments.startPoints(2, i), segments.endPoints(2, i)], ...
+                            '-', 'Color', [0.72, 0.72, 0.72], 'LineWidth', 0.9, ...
+                            'DisplayName', 'Obstacle travel segment');
+                        firstTravel = false;
+                    else
+                        plot([segments.startPoints(1, i), segments.endPoints(1, i)], ...
+                            [segments.startPoints(2, i), segments.endPoints(2, i)], ...
+                            '-', 'Color', [0.72, 0.72, 0.72], 'LineWidth', 0.9, ...
+                            'HandleVisibility', 'off');
+                    end
+                end
+
+                if firstInit
+                    plot(initialCenters(1, i) + radii(i) * cos(phi), ...
+                        initialCenters(2, i) + radii(i) * sin(phi), '--', ...
+                        'Color', [0.65, 0.65, 0.65], 'LineWidth', 1.0, ...
+                        'DisplayName', 'Initial obstacle boundary (t=0)');
+                    firstInit = false;
+                else
+                    plot(initialCenters(1, i) + radii(i) * cos(phi), ...
+                        initialCenters(2, i) + radii(i) * sin(phi), '--', ...
+                        'Color', [0.65, 0.65, 0.65], 'LineWidth', 1.0, ...
+                        'HandleVisibility', 'off');
+                end
+
+                if firstFinal
+                    plot(finalCenters(1, i) + radii(i) * cos(phi), ...
+                        finalCenters(2, i) + radii(i) * sin(phi), '-', ...
+                        'Color', [0.15, 0.15, 0.15], 'LineWidth', 1.5, ...
+                        'DisplayName', 'Final obstacle boundary');
+                    firstFinal = false;
+                else
+                    plot(finalCenters(1, i) + radii(i) * cos(phi), ...
+                        finalCenters(2, i) + radii(i) * sin(phi), '-', ...
+                        'Color', [0.15, 0.15, 0.15], 'LineWidth', 1.5, ...
+                        'HandleVisibility', 'off');
+                end
+
+                rEff = radii(i) + obj.obstacles.robotRadius + obj.obstacles.safetyMargin;
+                if firstInflated
+                    plot(finalCenters(1, i) + rEff * cos(phi), ...
+                        finalCenters(2, i) + rEff * sin(phi), ':', ...
+                        'Color', [0.85, 0.33, 0.10], 'LineWidth', 1.3, ...
+                        'DisplayName', 'Inflated safety ring R_{eff}');
+                    firstInflated = false;
+                else
+                    plot(finalCenters(1, i) + rEff * cos(phi), ...
+                        finalCenters(2, i) + rEff * sin(phi), ':', ...
+                        'Color', [0.85, 0.33, 0.10], 'LineWidth', 1.3, ...
+                        'HandleVisibility', 'off');
+                end
+            end
+
+            [minClearance, idxMin] = min(obj.history.minClearance);
+            if isfinite(minClearance)
+                if minClearance >= 0.0
+                    plot(xTrue(idxMin), yTrue(idxMin), 'gp', 'MarkerSize', 12, ...
+                        'MarkerFaceColor', [0.10, 0.80, 0.20], ...
+                        'DisplayName', sprintf('Closest approach (%.2f m)', minClearance));
+                else
+                    plot(xTrue(idxMin), yTrue(idxMin), 'rx', 'MarkerSize', 12, ...
+                        'LineWidth', 2.0, ...
+                        'DisplayName', sprintf('Collision (%.2f m)', minClearance));
+                end
+            end
+            plot(xTrue(1), yTrue(1), 'go', 'MarkerSize', 8, ...
+                'MarkerFaceColor', 'g', 'DisplayName', 'Start');
+            plot(xTrue(end), yTrue(end), 'rs', 'MarkerSize', 8, ...
+                'MarkerFaceColor', 'r', 'DisplayName', 'End');
+
+            grid on;
+            axis equal;
+            xlabel('X [m]');
+            ylabel('Y [m]');
+            if any(obj.history.collision)
+                title('2D XY Obstacle Avoidance Trajectory (Collision Detected)');
+            else
+                title('2D XY Obstacle Avoidance Trajectory (Collision-Free)');
+            end
+            legend('Location', 'best');
+        end
+
+        function plotFigure14MinimumClearance(obj)
+            % Figure 14: Minimum true obstacle clearance vs. time [m].
+            Simulator.createFigure('Fig 14: Minimum Obstacle Clearance vs. Time', 14);
+            hold on;
+
+            t = obj.history.t;
+            clearance = obj.history.minClearance;
+            plot(t, clearance, 'b-', 'LineWidth', 1.8, ...
+                'DisplayName', 'min_i (||p_{true} - c_i|| - r_i - r_{robot})');
+            yline(0.0, 'r--', 'Zero clearance', 'LineWidth', 1.2, ...
+                'DisplayName', 'Zero clearance');
+            yline(obj.obstacles.safetyMargin, 'k:', 'Safety margin', ...
+                'LineWidth', 1.2, 'DisplayName', 'Safety margin');
+
+            grid on;
+            xlabel('Time [s]');
+            ylabel('Minimum Clearance [m]');
+            title(sprintf('Minimum Obstacle Clearance vs. Time (min=%.2f m, collisions=%d)', ...
+                min(clearance), nnz(obj.history.collision)));
             legend('Location', 'best');
         end
     end

@@ -144,6 +144,7 @@ classdef MultilaterationEstimatorTest < matlab.unittest.TestCase
             config.terminal.plot = false;
             config.sim.t_end = 10.0;
             config.ekf.enabled = true;
+            config.obstacles.enabled = false; % isolate beacon-aided vs IMU-only comparison
 
             cfgImu = config;
             cfgImu.beacons.enabled = false;

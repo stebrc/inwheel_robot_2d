@@ -128,6 +128,7 @@ classdef GuidanceTest < matlab.unittest.TestCase
             config.debug = false;
             config.terminal.plot = false;
             config.ekf.enabled = false; % nominal ground-truth feedback for this test
+            config.obstacles.enabled = false; % isolate nominal path tracking
 
             path = SplinePath2D(config.path.waypoints, config.path.ds, false);
             guidance = GuidanceController(config.guidance);
