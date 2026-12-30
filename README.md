@@ -5,7 +5,7 @@ This project models, guides, allocates, controls, and simulates a **2D planar di
 
 The closed loop also includes a noisy strapdown 2D IMU sensor model (`IMUSensor2D`), a configurable fixed beacon array (`RangeBearingSensor2D`), a weighted nonlinear least-squares multilateration estimator (`MultilaterationEstimator`), and a 6-state Extended Kalman Filter (`KalmanFilter2D`). IMU prediction runs at every time step, producing IMU-only dead reckoning that naturally drifts. When `config.beacons.enabled = true`, the EKF is periodically corrected by a global 2D position fix $\mathbf{p}_{ml}$ computed from noisy beacon ranges and body-frame bearings, with an analytically propagated position covariance $\mathbf{R}_{pos}$ (not a hardcoded constant) applied through the Joseph-form update `KalmanFilter2D.updatePosition`. Setting `config.beacons.enabled = false` isolates the drifting IMU-only dead-reckoning baseline so both modes can be compared directly. `GuidanceController` and `ThrustThetaController` consume the estimated state $\hat{\mathbf{x}}$ when `config.ekf.enabled = true` (or the true state $\mathbf{x}_{\mathrm{true}}$ when disabled for nominal comparison), closing the loop on the estimate.
 
-The closed loop also supports configurable circular obstacles (`ObstacleField2D`), including static obstacles and slowly moving obstacles that travel back and forth along fixed lines. The obstacle motion law is strictly internal to `ObstacleField2D`; `GuidanceController` receives only the instantaneous snapshot of obstacle centers and radii and applies a law-agnostic, smooth repulsive plus tangential reactive detour around each inflated obstacle boundary (`R_eff = r_obs + robot_radius + safety_margin`) before rejoining the spline. `Simulator` logs obstacle centers, true minimum clearance, and collision flags, and adds dedicated avoidance plots as Figures 13–14.
+The closed loop also supports configurable circular obstacles (`ObstacleField2D`), including static obstacles and faster factory-like repetitive agents (e.g., AGVs or forklifts) that cycle back and forth at constant speed along fixed lines. The obstacle motion law is strictly internal to `ObstacleField2D`; `GuidanceController` receives only the instantaneous snapshot of obstacle centers and radii and applies a law-agnostic, smooth repulsive plus tangential reactive detour around each inflated obstacle boundary (`R_eff = r_obs + robot_radius + safety_margin`) before rejoining the spline. `GuidanceController` exposes the exact internal thought-process vectors (`u_los`, `f_rep_total`, `f_tan_total`, `u_blend`, `activeMask`, `d_clear`), which `Simulator` logs at every step for a real-time Figure 15 guidance animation (with optional animated-GIF export), alongside obstacle centers, true minimum clearance, collision flags, and post-run Figures 13–14.
 
 The codebase follows MATLAB R2023b+ OOP engineering standards: strict `arguments` validation, explicit valid defaults on all constrained `classdef` properties, custom error identifiers, SI physical units, decoupled configuration, optional diagnostic plots, and `matlab.unittest.TestCase` verification—using **only base MATLAB** (no Curve Fitting, Mapping, or Optimization Toolboxes required).
 
@@ -238,8 +238,8 @@ $$
 
 The heading component of $\hat{\mathbf{x}}$ is wrapped to $[-\pi, \pi]$ and $\mathbf{P}$ is explicitly symmetrized via $\mathbf{P} \leftarrow \tfrac{1}{2}(\mathbf{P} + \mathbf{P}^\top)$. The Joseph form preserves symmetry and positive semi-definiteness numerically. With beacon aiding enabled, the IMU-only prediction still runs every step while periodic global position updates bound the position error instead of allowing dead-reckoning drift.
 
-### Circular Obstacles & Piecewise-Constant Motion Law (`ObstacleField2D`)
-Each configured obstacle $i \in \{1,\dots,M\}$ is a circle with center $\mathbf{c}_i(t)$ [m], radius $r_i > 0$ [m], constant speed magnitude $v_i \ge 0$ [m/s] ($v_i = 0$ for a static obstacle), fixed line-of-motion direction $\mathbf{d}_i$ normalized internally as $\mathbf{u}_i = \mathbf{d}_i / \|\mathbf{d}_i\|_2$, and travel half-span $h_i > 0$ [m]. Let $s_i(t)$ [m] be the signed offset from the initial center $\mathbf{c}_{i,0}$ along $\mathbf{u}_i$ and let $\sigma_i(t) \in \{+1, -1\}$ be the current motion sign (initialized from `initial_sign`). The internal motion law is piecewise-constant back-and-forth motion along a fixed line:
+### Circular Obstacles, Factory-Like Repetitive Motion & Guidance Thought-Process Diagnostics
+Each configured obstacle $i \in \{1,\dots,M\}$ is a circle with center $\mathbf{c}_i(t)$ [m], radius $r_i > 0$ [m], constant speed magnitude $v_i \ge 0$ [m/s] ($v_i = 0$ for a static obstacle), fixed line-of-motion direction $\mathbf{d}_i$ normalized internally as $\mathbf{u}_i = \mathbf{d}_i / \|\mathbf{d}_i\|_2$, and travel half-span $h_i > 0$ [m]. The default list contains one static obstacle on the spline plus two faster factory-agent obstacles (AGV/forklift-like agents) cycling across the S-curve at $1.4\text{ m/s}$ and $1.2\text{ m/s}$ with $h_i = 2.0\text{ m}$, so each visibly completes multiple back-and-forth cycles during a run. Let $s_i(t)$ [m] be the signed offset from the initial center $\mathbf{c}_{i,0}$ along $\mathbf{u}_i$ and let $\sigma_i(t) \in \{+1, -1\}$ be the current motion sign (initialized from `initial_sign`). The internal motion law is piecewise-constant back-and-forth motion along a fixed line:
 
 $$
 \mathbf{c}_i(t) = \mathbf{c}_{i,0} + s_i(t)\,\mathbf{u}_i, \qquad \frac{ds_i}{dt} = \sigma_i(t)\,v_i
@@ -277,6 +277,22 @@ T_{\mathrm{cmd}} = T_{\mathrm{cmd,nom}}\,\max\!\left(0,\, 1 - 0.35\max_i w_i\rig
 $$
 
 Because $w_i \to 0$ smoothly at $d_{\mathrm{inf}}$, the nominal LOS guidance law is recovered exactly once the obstacle is cleared, allowing the robot to rejoin the spline naturally.
+
+For transparent visualization and testing, `GuidanceController.compute` returns the exact internal thought-process vectors in its diagnostics struct: the nominal LOS unit vector $\mathbf{u}_{\mathrm{los}}$, the summed repulsive push $\mathbf{f}_{\mathrm{rep,total}}$, the summed tangential detour $\mathbf{f}_{\mathrm{tan,total}}$, the resulting blended command direction $\mathbf{u}_{\mathrm{blend}}$, the active mask, and the signed clearances to every inflated obstacle:
+
+$$
+\mathbf{f}_{\mathrm{rep,total}} = k_{\mathrm{rep}} \sum_{i=1}^{M} \mathbf{1}_{[d_{\mathrm{clear},i} < d_{\mathrm{inf}}]}\, w_i\,\rho_i\,\mathbf{n}_i, \qquad \mathbf{f}_{\mathrm{tan,total}} = k_{\mathrm{rep}} \sum_{i=1}^{M} \mathbf{1}_{[d_{\mathrm{clear},i} < d_{\mathrm{inf}}]}\, w_i\,f_{\mathrm{front},i}\,\mathbf{t}_i
+$$
+
+$$
+\mathbf{u}_{\mathrm{blend}} = \begin{bmatrix}\cos\theta_{\mathrm{cmd}} \\ \sin\theta_{\mathrm{cmd}}\end{bmatrix}, \qquad \mathbf{v}_{\mathrm{des}} = \mathbf{u}_{\mathrm{los}} + \mathbf{f}_{\mathrm{rep,total}} + \mathbf{f}_{\mathrm{tan,total}}
+$$
+
+$$
+\mathrm{activeMask}_i = \left[d_{\mathrm{clear},i} < d_{\mathrm{inf}}\right], \qquad d_{\mathrm{clear},i} = \|\hat{\mathbf{p}} - \mathbf{c}_i\|_2 - R_{\mathrm{eff},i}
+$$
+
+`Simulator` logs these arrays at every simulation step (`guidanceULos`, `guidanceFRep`, `guidanceFTan`, `guidanceUBlend`, `guidanceActiveMask`, `guidanceDClear`, plus `guidancePosition` for the exact feedback position $\hat{\mathbf{p}}$) so Figure 15 replays the exact closed-loop decisions without re-running dynamics.
 
 ### Kinetic Energy & Physical Invariants
 
@@ -322,9 +338,9 @@ flowchart LR
     ML -->|"p_ml, R_pos"| EKF
     EKF -->|"x_hat (enabled) / x_true (disabled)"| GUID
     EKF -->|"x_hat (enabled) / x_true (disabled)"| CTRL
-    OBS["ObstacleField2D<br/>Static & Moving Circles<br/>Internal Motion Law"] -->|"snapshot: centers, radii ONLY"| GUID
+    OBS["ObstacleField2D<br/>Static & Factory-Like Repetitive Agents<br/>Internal Motion Law"] -->|"snapshot: centers, radii ONLY"| GUID
     OBS -.->|"centers, travel segments<br/>true clearance & collision"| LOG
-    GUID -.->|"e_y, s, p_la, avoidance diag"| LOG["Simulator History<br/>& 14 Dedicated Figures"]
+    GUID -.->|"e_y, s, p_la, thought vectors<br/>u_los, f_rep, f_tan, u_blend, activeMask"| LOG["Simulator History<br/>14 Post-Run Figs & Live Fig 15"]
     ALLOC -.->|"invert([F_L; F_R])"| LOG
     ROBOT -.->|"x_true & KE"| LOG
     IMU -.->|"raw IMU"| LOG
@@ -338,10 +354,10 @@ pid_test_project/
 ├── main.m                        # Root entry point (dynamic addpath, wiring, guided run)
 ├── README.md                     # Project documentation (this file)
 ├── mdl/
-│   └── init_robot_params.m       # Config: robot, control, path, guidance, sim, imu, ekf, beacons, obstacles, flags
+│   └── init_robot_params.m       # Config: robot, control, path, guidance, sim, imu, ekf, beacons, obstacles, animation, flags
 └── src/
     ├── SplinePath2D.m            # Two-pass C² arc-length cubic spline, projection & look-ahead
-    ├── GuidanceController.m      # LOS / look-ahead guidance, curvature slowdown & goal taper
+    ├── GuidanceController.m      # LOS guidance, curvature slowdown, reactive avoidance & thought-vector diagnostics
     ├── ThrustThetaController.m   # Wrapped-angle heading PID & speed PID with anti-windup
     ├── ControlAllocator.m        # Differential-drive mixer matrix, saturation & inverse
     ├── InWheelRobot2D.m          # 6-state planar rigid-body dynamics (RK4) & kinetic energy
@@ -349,8 +365,8 @@ pid_test_project/
     ├── RangeBearingSensor2D.m    # Noisy range/bearing fixed beacon array model
     ├── MultilaterationEstimator.m# Weighted NLLS fix + analytical covariance propagation
     ├── KalmanFilter2D.m          # 6-state EKF with IMU prediction & Joseph position/gyro updates
-    ├── ObstacleField2D.m         # Circular obstacles, internal back-and-forth motion, snapshot & clearance
-    ├── Simulator.m               # Orchestrator, closed loop, beacon/obstacle updates, logging & 14 figs
+    ├── ObstacleField2D.m         # Static/factory repetitive circular obstacles, internal motion, snapshot & clearance
+    ├── Simulator.m               # Orchestrator, closed loop, logging, 14 post-run figs & live Fig 15 animation
     ├── SplinePath2DTest.m        # Unit tests for interpolation, invariants, curvature & errors
     ├── GuidanceTest.m            # Unit tests for LOS, curvature scaling, goal stop & closed loop
     ├── AllocatorTest.m           # Unit tests for mixer round-trip & saturation clamping
@@ -360,7 +376,7 @@ pid_test_project/
     ├── RangeBearingSensor2DTest.m# Unit tests for beacon ranges, bearings, masking & errors
     ├── MultilaterationEstimatorTest.m # Unit tests for NLLS fixes, covariance & closed loop
     ├── KalmanFilter2DTest.m      # Unit tests for EKF drift, PSD covariance & closed loop
-    └── ObstacleField2DTest.m     # Unit tests for static/moving obstacles, snapshot API & avoidance
+    └── ObstacleField2DTest.m     # Unit tests for static/repetitive obstacles, thought-vector diagnostics & avoidance
 ```
 
 ---
@@ -426,7 +442,7 @@ Defined in `mdl/init_robot_params.m`:
 | `config.beacons.max_range` | `(1,1) double` | `Inf` | m | Beacon visibility range limit (`Inf` = all visible) |
 | `config.beacons.seed` | integer scalar | `101` | — | Deterministic RNG seed for beacon noise stream |
 | `config.beacons.debug` | `(1,1) logical` | `false` | — | Per-measurement beacon logging |
-| `config.obstacles.enabled` | `(1,1) logical` | `true` | — | Enables static/moving obstacle avoidance |
+| `config.obstacles.enabled` | `(1,1) logical` | `true` | — | Enables static/factory-repetitive obstacle avoidance |
 | `config.obstacles.robot_radius` | `(1,1) double` | `0.35` | m | Robot collision radius in obstacle clearance checks |
 | `config.obstacles.safety_margin` | `(1,1) double` | `0.45` | m | Additional safety margin outside actual obstacle boundary |
 | `config.obstacles.influence_dist` | `(1,1) double` | `2.5` | m | Reactive steering range beyond inflated radius $R_{\mathrm{eff}}$ |
@@ -434,10 +450,16 @@ Defined in `mdl/init_robot_params.m`:
 | `config.obstacles.debug` | `(1,1) logical` | `false` | — | Per-obstacle initialization logging |
 | `config.obstacles.list` | struct array | 3 obstacles | m, m/s, m | Each entry: `center` (`2x1` [m]), `radius` (`> 0` [m]), `speed` (`>= 0` [m/s], `0` = static), `direction` (`2x1` fixed line vector, normalized internally), `travel_half_span` (`> 0` [m]), optional `initial_sign` (`+1` or `-1`, default `+1`) |
 | `config.obstacles.list(1)` | struct | center `[8.0; 2.5]`, radius `0.5`, speed `0.0`, half-span `1.0` | m | Static obstacle directly on the S-curve at waypoint `[8.0; 2.5]` |
-| `config.obstacles.list(2)` | struct | center `[12.0; 6.5]`, radius `0.45`, speed `0.4`, direction `[-1.0; 1.0]`, half-span `1.8` | m, m/s | Slowly moving obstacle crossing laterally near the mid S-curve |
-| `config.obstacles.list(3)` | struct | center `[20.0; 2.0]`, radius `0.45`, speed `0.5`, direction `[0.0; 1.0]`, half-span `1.5` | m, m/s | Slowly moving obstacle crossing laterally near the final leg |
+| `config.obstacles.list(2)` | struct | center `[13.0; 6.5]`, radius `0.45`, speed `1.4`, direction `[0.0; 1.0]`, half-span `2.0`, `initial_sign = +1` | m, m/s | Fast factory-agent obstacle crossing laterally near the mid S-curve (period `5.71 s`) |
+| `config.obstacles.list(3)` | struct | center `[22.0; 3.0]`, radius `0.45`, speed `1.2`, direction `[0.0; 1.0]`, half-span `2.0`, `initial_sign = -1` | m, m/s | Fast factory-agent obstacle crossing laterally near the final leg (period `6.67 s`) |
+| `config.animation.enabled` | `(1,1) logical` | `true` | — | Enables live Figure 15 guidance thought-process animation during `sim.run()` |
+| `config.animation.frame_stride` | `(1,1) double` | `10` | steps | Render every N-th simulation step (`dt = 0.005 s` gives frames every `0.05 s` of sim time) |
+| `config.animation.pause_dt` | `(1,1) double` | `0.02` | s | Per-frame pause pacing the animation |
+| `config.animation.save_gif` | `(1,1) logical` | `false` | — | Export animation frames to an animated GIF via base-MATLAB `getframe`/`rgb2ind`/`imwrite` |
+| `config.animation.gif_filename` | char row / string | `'obstacle_avoidance_guidance.gif'` | — | Output path for the optional animated GIF |
+| `config.animation.trail_length` | `(1,1) double` | `150` | steps | Number of past simulation steps kept as fading robot/obstacle trails |
 | `config.debug` | `(1,1) logical` | `true` | — | High-level progress logging |
-| `config.terminal.plot` | `(1,1) logical` | `true` | — | Enables 14 dedicated post-simulation diagnostic figures |
+| `config.terminal.plot` | `(1,1) logical` | `true` | — | Enables 14 post-run diagnostic figures and live Figure 15 animation (when `config.animation.enabled = true`) |
 
 ---
 
@@ -452,7 +474,7 @@ main
 
 Because `main.m` runs as a script starting with `close all; clear; clc;`, all objects and logged telemetry (`config`, `path`, `guidance`, `controller`, `allocator`, `robot`, `imu`, `ekf`, `beacons`, `mlEstimator`, `obstacles`, `sim`, and `results`) remain in the base workspace after execution.
 
-Builds the 7-waypoint S-curve spline (`~28.8 m` arc length), runs closed-loop LOS guidance with reactive obstacle avoidance through the PID controller, mixer, and RK4 robot plant with noisy-IMU EKF prediction and periodic beacon-aided global position updates, stops early upon entering `r_goal` (or runs to `t_end`), and opens **14 dedicated standalone diagnostic figures** (no subplot grids, gated behind `config.terminal.plot`):
+Builds the 7-waypoint S-curve spline (`~28.8 m` arc length), runs closed-loop LOS guidance with reactive obstacle avoidance through the PID controller, mixer, and RK4 robot plant with noisy-IMU EKF prediction and periodic beacon-aided global position updates, and stops early upon entering `r_goal` (or runs to `t_end`). During the run, when `config.animation.enabled = true` and `config.terminal.plot = true`, it opens the live **Figure 15** guidance thought-process animation; after the run it opens **14 dedicated standalone diagnostic figures (Figures 1–14)** (no subplot grids, gated behind `config.terminal.plot`):
 
 1. **Fig 1 — 2D XY Path Following & Orientation Vectors:** discrete waypoints, smooth spline curve, actual trajectory, goal zone circle, Start/End markers, and fixed-length heading ($\psi$, orange) and course ($\chi$, cyan) `quiver` arrows with `axis equal`.
 2. **Fig 2 — Angle Tracking:** consistently aligned/unwrapped path tangent $\theta_p(t)$, LOS command $\theta_{\text{cmd}}(t)$, robot heading $\psi(t)$, and course angle $\chi(t)$ [deg] vs. time.
@@ -468,8 +490,9 @@ Builds the 7-waypoint S-curve spline (`~28.8 m` arc length), runs closed-loop LO
 12. **Fig 12 — Propagated Multilateration Error vs. EKF Position Uncertainty:** time series of actual multilateration error $\|\mathbf{p}_{ml} - \mathbf{p}_{\mathrm{true}}\|$ [m], propagated 1-$\sigma$ and 2-$\sigma$ bounds $\sqrt{\mathrm{tr}(\mathbf{R}_{pos})}$ [m] and $2\sqrt{\mathrm{tr}(\mathbf{R}_{pos})}$ [m], and EKF position error $\|\hat{\mathbf{p}} - \mathbf{p}_{\mathrm{true}}\|$ [m] vs. time [s], showing bounded global localization relative to IMU-only drift.
 13. **Fig 13 — 2D XY Obstacle Avoidance Trajectory:** spline path, waypoints, true trajectory $\mathbf{x}_{\mathrm{true}}(t)$, EKF trajectory $\hat{\mathbf{x}}(t)$, initial obstacle circles (dashed) and final obstacle circles (solid), fixed travel-segment lines for moving obstacles, dotted inflated safety rings $R_{\mathrm{eff},i}$, and a green collision-free closest-approach marker (or red collision marker) with `axis equal`.
 14. **Fig 14 — Minimum Obstacle Clearance vs. Time:** true minimum clearance $d_{\mathrm{min}}(t) = \min_i(\|\mathbf{p}_{\mathrm{true}} - \mathbf{c}_i\| - r_i - r_{\mathrm{robot}})$ [m], a dashed zero-clearance collision threshold, and a dotted safety-margin line, with title reporting the minimum clearance and collision count.
+15. **Fig 15 — Guidance Thought Process Animation (live during `sim.run()`):** single pre-allocated 2D `axis equal` view with fixed limits covering the spline, waypoints, goal zone, and obstacle travel corridors (faint dashed lines). Handles are created once and updated in-place via `XData`/`YData`/`UData`/`VData` (no per-frame `cla`) every `frame_stride` steps: filled physical obstacle circles $r_i$, dotted inflated rings $R_{\mathrm{eff},i}$, active-only influence rings $d_{\mathrm{inf}}$, amber/red active highlighting versus slate-gray inactive styling, true robot body $\mathbf{x}_{\mathrm{true}}$, estimate marker $\hat{\mathbf{x}}$, fading robot and obstacle trails, look-ahead marker $\mathbf{p}_{la}$ with dashed line from $\hat{\mathbf{p}}$, and thought-process arrows from $\hat{\mathbf{p}}$: blue $\mathbf{u}_{\mathrm{los}}$, red $\mathbf{f}_{\mathrm{rep,total}}$, magenta $\mathbf{f}_{\mathrm{tan,total}}$, and thick green $\mathbf{u}_{\mathrm{blend}}$. A top-left HUD reports time $t$ [s], minimum true clearance [m], active obstacle count, $T_{\mathrm{cmd}}$ [N], and mode (`NOMINAL LOS` or `AVOIDING`). Set `config.animation.save_gif = true` to export frames to `config.animation.gif_filename` using base-MATLAB `getframe` → `rgb2ind` → `imwrite(..., 'gif', 'WriteMode', 'append')`; tune playback with `frame_stride`, `pause_dt`, and `trail_length`.
 
-In legacy command-schedule mode (no `SplinePath2D`/`GuidanceController`), Figures 1, 2, 5, 6, 7, and (when an EKF is configured) 8–10 are generated automatically; Figures 11–12 are added when beacon updates are active, and Figures 13–14 are added when obstacle logging is active (`config.obstacles.enabled = true` with obstacles in `config.obstacles.list`).
+In legacy command-schedule mode (no `SplinePath2D`/`GuidanceController`), Figures 1, 2, 5, 6, 7, and (when an EKF is configured) 8–10 are generated automatically; Figures 11–12 are added when beacon updates are active, and Figures 13–14 are added when obstacle logging is active (`config.obstacles.enabled = true` with obstacles in `config.obstacles.list`). Figure 15 is shown only in guided mode with active obstacles, `config.terminal.plot = true`, and `config.animation.enabled = true`.
 
 ### 2. Run the Full Unit Test Suite
 
@@ -497,9 +520,10 @@ Analytical pre-flight simulation with identical not-a-knot cubic spline, LOS gui
 - **Beacon-aided (`config.beacons.enabled = true`, default):** every `config.beacons.update_period` (default `0.2 s`), visible beacon ranges and body bearings are sampled, multilateration computes $\mathbf{p}_{ml}$ and its propagated $\mathbf{R}_{pos}$, and the EKF applies `updatePosition` with that covariance. Global position errors remain bounded instead of drifting, `trace(P)` decreases at each position update and grows between updates, and the expected trend is a strictly smaller final and RMS position estimation error than the IMU-only baseline, as asserted by the closed-loop unit test. Figure 11 visualizes beacon geometry, fixes, and covariance ellipses; Figure 12 compares the actual multilateration error against its propagated uncertainty bound and the resulting EKF position error.
 
 ### Obstacle Avoidance Behavior (Default Obstacles Enabled)
-- **Default obstacle set:** 1 static circle of radius `0.5 m` directly on the spline at waypoint `[8.0; 2.5]`, plus 2 slowly moving circles of radius `0.45 m` crossing the path laterally near `[12.0; 6.5]` and `[20.0; 2.0]` at `0.4 m/s` and `0.5 m/s` with fixed travel half-spans `1.8 m` and `1.5 m`. Motion is exact piecewise-constant back-and-forth travel along each fixed direction line with instantaneous sign reversal at $\pm h_i$.
-- **Closed-loop outcome:** the robot detects each inflated obstacle boundary $R_{\mathrm{eff},i} = r_i + 0.35 + 0.45 = r_i + 0.80\text{ m}$ inside `2.5 m` influence range, selects a consistent tangential detour side, smoothly leaves and rejoins the spline, and reaches the goal before `t_end = 20.0 s` with **zero collisions** and positive true minimum clearance (approximately `0.60 m` with `config.obstacles.k_rep = 1.5`). Setting `config.obstacles.enabled = false` isolates the nominal no-obstacle tracking response (`max |e_y| ≈ 0.20 m`).
+- **Default obstacle set:** 1 static circle of radius `0.5 m` directly on the spline at waypoint `[8.0; 2.5]`, plus 2 faster factory-agent circles of radius `0.45 m` crossing the S-curve laterally at `1.4 m/s` (center `[13.0; 6.5]`, direction `[0; 1]`, half-span `2.0 m`, `initial_sign = +1`) and `1.2 m/s` (center `[22.0; 3.0]`, direction `[0; 1]`, half-span `2.0 m`, `initial_sign = -1`). Their back-and-forth periods are `5.71 s` and `6.67 s`, so both agents visibly cycle multiple times during the run. Motion is exact piecewise-constant back-and-forth travel along each fixed direction line with instantaneous sign reversal at $\pm h_i$.
+- **Closed-loop outcome:** the robot detects each inflated obstacle boundary $R_{\mathrm{eff},i} = r_i + 0.35 + 0.45 = r_i + 0.80\text{ m}$ inside `2.5 m` influence range, selects a consistent tangential detour side, smoothly leaves and rejoins the spline, and reaches the goal before `t_end = 20.0 s` with **zero collisions** and positive true minimum clearance (nominal pre-flight simulation with the identical guidance/controller/RK4 equations reaches the goal near `t ≈ 15.9 s` with minimum true clearance approximately `0.60 m` at `config.obstacles.k_rep = 1.5`). Setting `config.obstacles.enabled = false` isolates the nominal no-obstacle tracking response (`max |e_y| ≈ 0.20 m`).
 - **Law-agnostic interface:** `GuidanceController.compute` accepts only a snapshot containing `centers` (`2xM`) and `radii` (`1xM`); passing no snapshot or an empty snapshot reproduces the exact nominal LOS commands, preserving backward compatibility.
+- **Thought-process vectors:** every guidance call returns `u_los` (`2x1` unit), `f_rep_total` (`2x1`), `f_tan_total` (`2x1`), `u_blend` (`2x1` unit, equal to $[\cos\theta_{\mathrm{cmd}}; \sin\theta_{\mathrm{cmd}}]$), `activeMask` (`1xM` logical, true iff $d_{\mathrm{clear},i} < d_{\mathrm{inf}}$), and `d_clear` (`1xM` [m]); `Simulator` logs them at every step as `guidanceULos`, `guidanceFRep`, `guidanceFTan`, `guidanceUBlend`, `guidanceActiveMask`, `guidanceDClear`, and `guidancePosition`.
 - **Static straight-path test:** with a single stationary obstacle directly on a straight path from `[0; 0]` to `[10; 0]`, guidance produces a positive-`y` lateral detour with strictly positive minimum clearance, reaches the goal, and logs `obstacleCenters` of size `2x1xN`.
 
 ### Unit Test Coverage
@@ -509,6 +533,6 @@ Analytical pre-flight simulation with identical not-a-knot cubic spline, LOS gui
 - **`RangeBearingSensor2DTest`:** zero-noise exact ranges and wrapped body-frame bearings, bearing wrapping across $\pm\pi$, `max_range` visibility masking and `NaN` entries, deterministic seeded noise and `reset`, and validation error identifiers.
 - **`MultilaterationEstimatorTest`:** zero-noise exact position recovery within `1e-6 m` for $M = 2, 3, 4$, range-only mode and insufficient-beacon error, covariance trace scaling quadratically with noise standard deviation (doubling $\sigma_r$ quadruples `trace(R_pos)`), larger covariance for collinear/clustered poor geometry, validation errors, and closed-loop beacon-aided error strictly below IMU-only dead reckoning.
 - **`KalmanFilter2DTest`:** zero-noise EKF short-run agreement with ground truth, dead-reckoning position drift and monotonic covariance trace growth under noise/bias, symmetry and positive semi-definiteness of `P`, heading wrapping and gyro update, `updatePosition` trace shrinkage with Joseph-form symmetry/PSD and validation errors, closed-loop estimated-state feedback completion, and invalid dimension/covariance error handling.
-- **`ObstacleField2DTest`:** exact static obstacle invariance at its initial center, constant-speed back-and-forth motion along a normalized fixed line with strict sign reversal at $\pm h_i$ (`travel_half_span`, including negative `initial_sign` and omitted-sign `+1` default), snapshot exposing only `centers` and `radii`, validation errors for missing/malformed configuration fields, disabled field behavior (`Inf` clearance, no collision), static obstacle avoidance on a straight path with positive clearance and goal arrival, and closed-loop static + slowly moving obstacle avoidance with zero collisions (`min true clearance >= 0`) and logged center history of size `2xMxN`.
+- **`ObstacleField2DTest`:** exact static obstacle invariance at its initial center, constant-speed back-and-forth motion along a normalized fixed line with strict sign reversal at $\pm h_i$ (`travel_half_span`, including negative `initial_sign` and omitted-sign `+1` default), snapshot exposing only `centers` and `radii`, validation errors for missing/malformed configuration fields, disabled field behavior (`Inf` clearance, no collision), guidance thought-process diagnostics (`u_los`/`u_blend` unit norms, `u_blend = [cos(theta_cmd); sin(theta_cmd)]`, `activeMask` true inside `influence_dist`, finite `d_clear`, zero forces when inactive or with no obstacles), static obstacle avoidance on a straight path with positive clearance and goal arrival, and closed-loop factory-agent obstacle avoidance with zero collisions (`min true clearance >= 0`), active/inactive masks, and logged center history of size `2xMxN` plus thought-vector history of size `2xN` (`nObs x N` for `activeMask`/`d_clear`).
 - **`AllocatorTest`, `ControllerTest`, `Robot2DTest`:** mixer round-trip & saturation, angle wrapping & anti-windup, equal/opposite wheel thrust invariants, kinetic energy conservation/dissipation, and legacy schedule simulation.
 

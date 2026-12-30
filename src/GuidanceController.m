@@ -24,7 +24,10 @@ classdef GuidanceController < handle
     %      head-on approaches, and the detour weight uses a C1 smoothstep that
     %      vanishes at influence_dist so the nominal LOS law is recovered
     %      exactly once clear. Thrust is tapered modestly when clearance is
-    %      tight to preserve turn authority.
+    %      tight to preserve turn authority. Diagnostics expose the exact
+    %      internal vectors u_los, f_rep_total, f_tan_total, u_blend, plus
+    %      activeMask and d_clear for every obstacle, enabling faithful live
+    %      guidance visualization and unit verification.
     %
     % References:
     %   Fossen, T. I. (2011). Handbook of Marine Craft Hydrodynamics and
@@ -207,8 +210,13 @@ classdef GuidanceController < handle
             obstacleMinClearance = Inf;
             obstacleThrustScale = 1.0;
             obstacleHeadingOffset = 0.0;
-            if ~isempty(obsRadii) && obj.k_rep > 0
-                M = numel(obsRadii);
+            M = numel(obsRadii);
+            fRepTotal = zeros(2, 1);
+            fTanTotal = zeros(2, 1);
+            activeMask = false(1, M);
+            dClearVec = zeros(1, M);
+
+            if M > 0
                 if numel(obj.avoidSides) < M
                     obj.avoidSides = [obj.avoidSides, zeros(1, M - numel(obj.avoidSides))];
                 elseif numel(obj.avoidSides) > M
@@ -230,12 +238,14 @@ classdef GuidanceController < handle
                         n_i = offset / dist;
                     end
                     dClear = dist - rEff;
+                    dClearVec(i) = dClear;
 
                     if dClear < obj.influence_dist
                         progress = (obj.influence_dist - dClear) / obj.influence_dist;
                         progress = min(max(progress, 0.0), 1.0);
                         weight = progress^2 * (3.0 - 2.0 * progress);
 
+                        activeMask(i) = true;
                         obstacleActive = true;
                         obstacleMinClearance = min(obstacleMinClearance, dClear);
                         maxWeight = max(maxWeight, weight);
@@ -261,14 +271,17 @@ classdef GuidanceController < handle
                         breachFrac = min(max(-dClear / max(rEff, 0.1), 0.0), 1.0);
                         radialGain = 0.25 + 0.25 * breachFrac;
 
-                        vDes = vDes + obj.k_rep * weight * ...
-                            (frontFactor * tangent + radialGain * n_i);
+                        fRepTotal = fRepTotal + ...
+                            obj.k_rep * weight * radialGain * n_i;
+                        fTanTotal = fTanTotal + ...
+                            obj.k_rep * weight * frontFactor * tangent;
                     else
                         obj.avoidSides(i) = 0.0;
                     end
                 end
 
-                if obstacleActive
+                if obstacleActive && obj.k_rep > 0
+                    vDes = uLos + fRepTotal + fTanTotal;
                     if hypot(vDes(1), vDes(2)) > 1e-9
                         thetaCmd = atan2(vDes(2), vDes(1));
                     end
@@ -278,6 +291,7 @@ classdef GuidanceController < handle
                         cos(thetaCmd - thetaNom));
                 end
             end
+            uBlend = [cos(thetaCmd); sin(thetaCmd)];
 
             cmd = [TCmd; thetaCmd];
             diag = struct( ...
@@ -295,7 +309,13 @@ classdef GuidanceController < handle
                 'obstacle_active', obstacleActive, ...
                 'obstacle_min_clearance', obstacleMinClearance, ...
                 'obstacle_thrust_scale', obstacleThrustScale, ...
-                'obstacle_heading_offset', obstacleHeadingOffset);
+                'obstacle_heading_offset', obstacleHeadingOffset, ...
+                'u_los', uLos, ...
+                'f_rep_total', fRepTotal, ...
+                'f_tan_total', fTanTotal, ...
+                'u_blend', uBlend, ...
+                'activeMask', activeMask, ...
+                'd_clear', dClearVec);
 
             if obj.debug
                 fprintf('[GuidanceController] s=%.2f/%.2f m, e_y=%.3f m, T=%.2f N, theta=%.1f deg, goal=%d\n', ...

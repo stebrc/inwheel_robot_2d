@@ -121,7 +121,7 @@ function config = init_robot_params()
     config.beacons.seed = 101;                        % Deterministic RNG seed (integer)
     config.beacons.debug = false;                     % Per-measurement beacon logging flag
 
-    % Static and Slowly Moving Circular Obstacles (Reactive Avoidance)
+    % Static and Factory-Like Repetitive Moving Circular Obstacles
     % Each list entry defines a circular obstacle with fields:
     %   center           [x_c; y_c] initial center [m] (2x1)
     %   radius           > 0 circle radius [m]
@@ -138,16 +138,25 @@ function config = init_robot_params()
     config.obstacles.k_rep = 1.5;              % Repulsive/detour gain [-]
     config.obstacles.debug = false;            % Per-step obstacle logging flag
     config.obstacles.list = struct( ...
-        'center', {[8.0; 2.5], [12.0; 6.5], [20.0; 2.0]}, ...
+        'center', {[8.0; 2.5], [13.0; 6.5], [22.0; 3.0]}, ...
         'radius', {0.50, 0.45, 0.45}, ...
-        'speed', {0.0, 0.4, 0.5}, ...
-        'direction', {[1.0; 0.0], [-1.0; 1.0], [0.0; 1.0]}, ...
-        'travel_half_span', {1.0, 1.8, 1.5}, ...
-        'initial_sign', {1.0, 1.0, 1.0});
+        'speed', {0.0, 1.4, 1.2}, ...
+        'direction', {[1.0; 0.0], [0.0; 1.0], [0.0; 1.0]}, ...
+        'travel_half_span', {1.0, 2.0, 2.0}, ...
+        'initial_sign', {1.0, 1.0, -1.0});
     % Default list: 1 static obstacle directly on the spline (waypoint [8; 2.5])
-    % and 2 slowly moving obstacles crossing the S-curve laterally at 0.4-0.5 m/s.
+    % plus 2 faster factory-agent obstacles (AGV/forklift-like agents) cycling
+    % back-and-forth across the S-curve at 1.4 m/s and 1.2 m/s.
+
+    % Real-Time Guidance Thought-Process Animation (Figure 15)
+    config.animation.enabled = true;                       % Enable live Fig 15 animation
+    config.animation.frame_stride = 10;                    % Render every N-th simulation step
+    config.animation.pause_dt = 0.02;                      % Per-frame pause [s]
+    config.animation.save_gif = false;                     % Export animation to animated GIF
+    config.animation.gif_filename = 'obstacle_avoidance_guidance.gif'; % GIF output path
+    config.animation.trail_length = 150;                   % Past steps kept in fading trails
 
     % Global Debug and Visualization Flags
     config.debug = true;               % High-level simulation progress logging
-    config.terminal.plot = true;       % Enable 14 dedicated post-simulation diagnostic figures
+    config.terminal.plot = true;       % Enable 14 post-run diagnostic figures + live Fig 15 animation
 end

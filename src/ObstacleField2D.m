@@ -1,5 +1,6 @@
 classdef ObstacleField2D < handle
-    % ObstacleField2D Manages static and slowly moving circular obstacles in 2D.
+    % ObstacleField2D Manages static and repetitively moving circular obstacles
+    % in 2D (e.g., fixed obstacles and factory AGV/forklift-like agents).
     %
     % Each obstacle i is configured by a struct with fields:
     %   center           (2x1) initial center [x_c; y_c] [m]

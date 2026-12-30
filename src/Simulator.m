@@ -34,8 +34,11 @@ classdef Simulator < handle
     % collision flags, plus commands, course angle (chi), sideslip angle (beta),
     % path tangent angle (theta_p), cross-track error (e_y), heading error
     % (e_psi), arc-length progress, look-ahead targets, signed curvature
-    % (kappa), wrenches, wheel thrusts, and kinetic energy. Generates 14
-    % dedicated standalone diagnostic figures gated behind config.terminal.plot.
+    % (kappa), wrenches, wheel thrusts, kinetic energy, and the exact guidance
+    % thought-process vectors (u_los, f_rep_total, f_tan_total, u_blend,
+    % activeMask, d_clear). Generates 14 dedicated post-run diagnostic figures
+    % (Figures 1-14) plus an optional live Figure 15 guidance thought-process
+    % animation gated behind config.terminal.plot and config.animation.enabled.
     %
     % References:
     %   Fossen, T. I. (2021). Handbook of Marine Craft Hydrodynamics and
@@ -70,6 +73,7 @@ classdef Simulator < handle
         hasBeacons (1,1) logical = false
         hasObstacles (1,1) logical = false
         stepsPerBeaconUpdate (1,1) double {mustBeFinite, mustBePositive, mustBeInteger} = 1
+        animationConfig struct = struct()
         history struct = struct()
     end
 
@@ -230,6 +234,7 @@ classdef Simulator < handle
             end
 
             obj.config = config;
+            obj.animationConfig = Simulator.parseAnimationConfig(config);
             obj.robot = robot;
             obj.allocator = allocator;
             obj.controller = controller;
@@ -260,6 +265,13 @@ classdef Simulator < handle
                 'obstacleCenters', zeros(2, nObstacles, nSteps), ...
                 'minClearance', Inf(nSteps, 1), ...
                 'collision', false(nSteps, 1), ...
+                'guidancePosition', zeros(2, nSteps), ...
+                'guidanceULos', zeros(2, nSteps), ...
+                'guidanceFRep', zeros(2, nSteps), ...
+                'guidanceFTan', zeros(2, nSteps), ...
+                'guidanceUBlend', zeros(2, nSteps), ...
+                'guidanceActiveMask', false(nObstacles, nSteps), ...
+                'guidanceDClear', zeros(nObstacles, nSteps), ...
                 'T_ref', zeros(nSteps, 1), ...
                 'theta_ref', zeros(nSteps, 1), ...
                 'T_cmd', zeros(nSteps, 1), ...
@@ -323,6 +335,18 @@ classdef Simulator < handle
             end
             if obj.hasObstacles
                 obj.obstacles.reset();
+            end
+
+            % Optional live Figure 15 guidance thought-process animation
+            anim = [];
+            gifFirst = true;
+            if obj.animationConfig.enabled && ...
+                    isfield(obj.config, 'terminal') && isstruct(obj.config.terminal) && ...
+                    isfield(obj.config.terminal, 'plot') && obj.config.terminal.plot
+                anim = obj.initGuidanceAnimation();
+                if ~isempty(anim) && anim.saveGif && isfile(anim.gifFilename)
+                    delete(anim.gifFilename);
+                end
             end
 
             beaconActive = obj.beaconUpdatesEnabled();
@@ -433,6 +457,13 @@ classdef Simulator < handle
                     obj.history.closestPoints(:, stepIdx) = gDiag.p_closest;
                     obj.history.lookaheadPoints(:, stepIdx) = gDiag.p_la;
                     obj.history.goalReached(stepIdx) = goalNow;
+                    obj.history.guidancePosition(:, stepIdx) = xFeedback(1:2);
+                    obj.history.guidanceULos(:, stepIdx) = gDiag.u_los;
+                    obj.history.guidanceFRep(:, stepIdx) = gDiag.f_rep_total;
+                    obj.history.guidanceFTan(:, stepIdx) = gDiag.f_tan_total;
+                    obj.history.guidanceUBlend(:, stepIdx) = gDiag.u_blend;
+                    obj.history.guidanceActiveMask(:, stepIdx) = gDiag.activeMask(:);
+                    obj.history.guidanceDClear(:, stepIdx) = gDiag.d_clear(:);
                 else
                     cmdIdx = find(t >= times - 1e-12, 1, 'last');
                     if isempty(cmdIdx)
@@ -476,6 +507,30 @@ classdef Simulator < handle
                 obj.history.kineticEnergyTotal(stepIdx) = energy.total;
 
                 recordedSteps = stepIdx;
+
+                % Live Figure 15 update (pre-created handles, no full redraw)
+                if ~isempty(anim)
+                    if anim.trailLength > 1
+                        anim.trailRobot(:, 1:end-1) = anim.trailRobot(:, 2:end);
+                        anim.trailRobot(:, end) = xTrue(1:2);
+                        if ~isempty(obsSnapshot.centers)
+                            anim.trailObstacles(:, :, 1:end-1) = ...
+                                anim.trailObstacles(:, :, 2:end);
+                            anim.trailObstacles(:, :, end) = obsSnapshot.centers;
+                        end
+                    else
+                        anim.trailRobot(:, end) = xTrue(1:2);
+                        if ~isempty(obsSnapshot.centers)
+                            anim.trailObstacles(:, :, end) = obsSnapshot.centers;
+                        end
+                    end
+                    isAnimFrame = (mod(stepIdx - 1, anim.frameStride) == 0) || ...
+                        goalNow || (stepIdx == nSteps);
+                    if isAnimFrame
+                        [anim, gifFirst] = obj.updateGuidanceAnimation( ...
+                            anim, stepIdx, gifFirst);
+                    end
+                end
 
                 % Early exit once final waypoint is reached within r_goal
                 if obj.useGuidance && goalNow
@@ -552,6 +607,380 @@ classdef Simulator < handle
     end
 
     methods (Access = private)
+        function anim = initGuidanceAnimation(obj)
+            % initGuidanceAnimation Builds the live Figure 15 handles once.
+            % Static background elements are drawn here; dynamic elements are
+            % pre-created with NaN/zero data and updated in-place every frame.
+            arguments
+                obj
+            end
+            anim = [];
+            if ~obj.useGuidance || ~obj.hasObstacles
+                return;
+            end
+
+            snap = obj.obstacles.getSnapshot();
+            radii = snap.radii;
+            M = numel(radii);
+            if M == 0
+                return;
+            end
+
+            cfgAnim = obj.animationConfig;
+            samples = obj.path.getSampledPath();
+            wps = obj.path.waypoints;
+            segments = obj.obstacles.getTravelSegments();
+            phi = linspace(0.0, 2.0 * pi, 65);
+            unitX = cos(phi);
+            unitY = sin(phi);
+
+            fig = figure(15);
+            clf(fig);
+            set(fig, 'Name', 'Fig 15: Guidance Thought Process Animation', ...
+                'NumberTitle', 'off', 'Color', 'w', ...
+                'Position', [80, 80, 1040, 620]);
+            ax = axes('Parent', fig);
+            hold(ax, 'on');
+            grid(ax, 'on');
+            axis(ax, 'equal');
+
+            % Static background: repetitive travel corridors, spline and goal.
+            firstTravel = true;
+            for i = 1:M
+                if segments.isMoving(i)
+                    if firstTravel
+                        plot(ax, [segments.startPoints(1, i), segments.endPoints(1, i)], ...
+                            [segments.startPoints(2, i), segments.endPoints(2, i)], ...
+                            '--', 'Color', [0.72, 0.72, 0.72], 'LineWidth', 0.8, ...
+                            'DisplayName', 'Obstacle travel corridor');
+                        firstTravel = false;
+                    else
+                        plot(ax, [segments.startPoints(1, i), segments.endPoints(1, i)], ...
+                            [segments.startPoints(2, i), segments.endPoints(2, i)], ...
+                            '--', 'Color', [0.72, 0.72, 0.72], 'LineWidth', 0.8, ...
+                            'HandleVisibility', 'off');
+                    end
+                end
+            end
+
+            splineHandle = plot(ax, samples.points(1, :), samples.points(2, :), ...
+                'k--', 'LineWidth', 1.4, 'DisplayName', 'Spline path');
+            wpHandle = plot(ax, wps(:, 1), wps(:, 2), 'ko', 'MarkerSize', 6, ...
+                'MarkerFaceColor', [0.95, 0.80, 0.20], 'DisplayName', 'Waypoints');
+
+            pGoal = obj.path.evaluate(obj.path.totalLength);
+            rGoal = obj.guidance.r_goal;
+            goalHandle = plot(ax, pGoal(1) + rGoal * unitX, ...
+                pGoal(2) + rGoal * unitY, ':', 'Color', [0.10, 0.60, 0.25], ...
+                'LineWidth', 1.3, 'DisplayName', 'Goal zone');
+
+            % Fixed axis limits covering the spline and all obstacle envelopes.
+            allX = [samples.points(1, :), wps(:, 1).'];
+            allY = [samples.points(2, :), wps(:, 2).'];
+            for i = 1:M
+                if segments.isMoving(i)
+                    allX = [allX, segments.startPoints(1, i), segments.endPoints(1, i)];
+                    allY = [allY, segments.startPoints(2, i), segments.endPoints(2, i)];
+                else
+                    allX = [allX, snap.centers(1, i)];
+                    allY = [allY, snap.centers(2, i)];
+                end
+            end
+            pad = max(radii) + obj.obstacles.robotRadius + ...
+                obj.obstacles.safetyMargin + obj.obstacles.influenceDist + 0.5;
+            xlim(ax, [min(allX) - pad, max(allX) + pad]);
+            ylim(ax, [min(allY) - pad, max(allY) + pad]);
+
+            % Rolling fading trails (finite points are updated in-place).
+            trailLength = cfgAnim.trail_length;
+            trailRobot = nan(2, trailLength);
+            trailObstacles = nan(2, M, trailLength);
+            robotTrailHandle = scatter(ax, NaN, NaN, 18, zeros(1, 3), 'filled', ...
+                'DisplayName', 'Robot trail');
+            obstacleTrailHandles = gobjects(1, M);
+            for i = 1:M
+                obstacleTrailHandles(i) = scatter(ax, NaN, NaN, 16, ...
+                    zeros(1, 3), 'filled', 'HandleVisibility', 'off');
+            end
+
+            % Dynamic obstacle handles: influence ring, inflated ring, body.
+            influenceHandles = gobjects(1, M);
+            inflatedHandles = gobjects(1, M);
+            bodyHandles = gobjects(1, M);
+            for i = 1:M
+                influenceHandles(i) = plot(ax, NaN, NaN, '-.', ...
+                    'Color', [0.95, 0.68, 0.25], 'LineWidth', 0.9, ...
+                    'HandleVisibility', 'off', 'Visible', 'off');
+                if i == 1
+                    inflatedHandles(i) = plot(ax, NaN, NaN, ':', ...
+                        'Color', [0.45, 0.52, 0.60], 'LineWidth', 1.2, ...
+                        'DisplayName', 'Inflated ring R_{eff}');
+                    bodyHandles(i) = patch('Parent', ax, ...
+                        'XData', unitX, 'YData', unitY, ...
+                        'FaceColor', [0.55, 0.62, 0.70], 'FaceAlpha', 0.88, ...
+                        'EdgeColor', [0.30, 0.36, 0.42], 'LineWidth', 1.2, ...
+                        'DisplayName', 'Obstacle physical r_i');
+                else
+                    inflatedHandles(i) = plot(ax, NaN, NaN, ':', ...
+                        'Color', [0.45, 0.52, 0.60], 'LineWidth', 1.2, ...
+                        'HandleVisibility', 'off');
+                    bodyHandles(i) = patch('Parent', ax, ...
+                        'XData', unitX, 'YData', unitY, ...
+                        'FaceColor', [0.55, 0.62, 0.70], 'FaceAlpha', 0.88, ...
+                        'EdgeColor', [0.30, 0.36, 0.42], 'LineWidth', 1.2, ...
+                        'HandleVisibility', 'off');
+                end
+            end
+
+            % Robot true body, EKF/feedback estimate, and look-ahead target.
+            rRobot = obj.obstacles.robotRadius;
+            robotBodyHandle = patch('Parent', ax, ...
+                'XData', pGoal(1) + rRobot * unitX, ...
+                'YData', pGoal(2) + rRobot * unitY, ...
+                'FaceColor', [0.20, 0.55, 0.95], 'FaceAlpha', 0.30, ...
+                'EdgeColor', [0.05, 0.25, 0.65], 'LineWidth', 1.8, ...
+                'DisplayName', 'Robot x_{true}');
+            xHatHandle = plot(ax, NaN, NaN, 'o', 'MarkerSize', 9, ...
+                'LineWidth', 1.6, 'MarkerEdgeColor', [0.75, 0.10, 0.10], ...
+                'DisplayName', 'Estimate x_{hat}');
+            lookaheadLineHandle = plot(ax, [NaN, NaN], [NaN, NaN], '--', ...
+                'Color', [0.25, 0.25, 0.25], 'LineWidth', 1.0, ...
+                'HandleVisibility', 'off');
+            lookaheadHandle = plot(ax, NaN, NaN, 'p', 'MarkerSize', 11, ...
+                'MarkerFaceColor', [1.0, 0.85, 0.10], ...
+                'MarkerEdgeColor', [0.35, 0.25, 0.00], 'LineWidth', 1.0, ...
+                'DisplayName', 'Look-ahead p_{la}');
+
+            % Guidance thought-process arrow handles (data-unit arrows).
+            qLos = quiver(ax, 0, 0, 0, 0, 0, ...
+                'Color', [0.10, 0.35, 0.90], 'LineWidth', 1.8, ...
+                'MaxHeadSize', 0.5, 'DisplayName', 'u_{los}');
+            qRep = quiver(ax, 0, 0, 0, 0, 0, ...
+                'Color', [0.90, 0.15, 0.15], 'LineWidth', 1.8, ...
+                'MaxHeadSize', 0.5, 'DisplayName', 'f_{rep,total}');
+            qTan = quiver(ax, 0, 0, 0, 0, 0, ...
+                'Color', [0.70, 0.15, 0.75], 'LineWidth', 1.8, ...
+                'MaxHeadSize', 0.5, 'DisplayName', 'f_{tan,total}');
+            qBlend = quiver(ax, 0, 0, 0, 0, 0, ...
+                'Color', [0.05, 0.65, 0.20], 'LineWidth', 2.6, ...
+                'MaxHeadSize', 0.5, 'DisplayName', 'u_{blend}');
+
+            hudHandle = text(ax, 0.015, 0.98, '', ...
+                'Units', 'normalized', 'VerticalAlignment', 'top', ...
+                'HorizontalAlignment', 'left', 'FontName', 'Courier New', ...
+                'FontSize', 9, 'Interpreter', 'none', ...
+                'BackgroundColor', [1.0, 1.0, 1.0], ...
+                'EdgeColor', [0.35, 0.35, 0.35], 'Margin', 4);
+
+            legend(ax, [splineHandle, wpHandle, goalHandle, bodyHandles(1), ...
+                inflatedHandles(1), robotBodyHandle, xHatHandle, ...
+                lookaheadHandle, qLos, qRep, qTan, qBlend], ...
+                {'Spline path', 'Waypoints', 'Goal zone', 'Obstacle r_i', ...
+                'Inflated R_{eff}', 'Robot x_{true}', 'Estimate x_{hat}', ...
+                'Look-ahead p_{la}', 'u_{los}', 'f_{rep,total}', ...
+                'f_{tan,total}', 'u_{blend}'}, ...
+                'Location', 'northeast', 'FontSize', 7);
+
+            xlabel(ax, 'X [m]');
+            ylabel(ax, 'Y [m]');
+            title(ax, 'Fig 15: Guidance Thought Process Animation');
+
+            anim = struct();
+            anim.fig = fig;
+            anim.ax = ax;
+            anim.radii = radii;
+            anim.unitX = unitX;
+            anim.unitY = unitY;
+            anim.robotRadius = rRobot;
+            anim.trailRobot = trailRobot;
+            anim.trailObstacles = trailObstacles;
+            anim.trailLength = trailLength;
+            anim.frameStride = cfgAnim.frame_stride;
+            anim.pauseDt = cfgAnim.pause_dt;
+            anim.saveGif = cfgAnim.save_gif;
+            anim.gifFilename = cfgAnim.gif_filename;
+            anim.gifDelay = max(cfgAnim.pause_dt, 0.02);
+            anim.arrowScale = max(1.0, 3.5 * rRobot);
+            anim.handles = struct( ...
+                'robotTrail', robotTrailHandle, ...
+                'obstacleTrails', obstacleTrailHandles, ...
+                'influenceRings', influenceHandles, ...
+                'inflatedRings', inflatedHandles, ...
+                'obstacleBodies', bodyHandles, ...
+                'robotBody', robotBodyHandle, ...
+                'xHat', xHatHandle, ...
+                'lookaheadLine', lookaheadLineHandle, ...
+                'lookaheadMarker', lookaheadHandle, ...
+                'qLos', qLos, ...
+                'qRep', qRep, ...
+                'qTan', qTan, ...
+                'qBlend', qBlend, ...
+                'hud', hudHandle);
+        end
+
+        function [anim, gifFirst] = updateGuidanceAnimation(obj, anim, stepIdx, gifFirst)
+            % updateGuidanceAnimation Updates existing handles for one frame.
+            arguments
+                obj
+                anim (1,1) struct
+                stepIdx (1,1) double {mustBeFinite, mustBePositive, mustBeInteger}
+                gifFirst (1,1) logical
+            end
+
+            pHat = obj.history.guidancePosition(:, stepIdx);
+            pTrue = obj.history.state(1:2, stepIdx);
+            pLa = obj.history.lookaheadPoints(:, stepIdx);
+            centers = obj.history.obstacleCenters(:, :, stepIdx);
+            active = obj.history.guidanceActiveMask(:, stepIdx);
+            radii = anim.radii;
+            M = numel(radii);
+            rRobot = anim.robotRadius;
+            rEffAdd = rRobot + obj.obstacles.safetyMargin;
+            rInflAdd = rEffAdd + obj.obstacles.influenceDist;
+
+            activeFace = [0.98, 0.62, 0.18];
+            activeEdge = [0.78, 0.25, 0.05];
+            activeRing = [0.85, 0.33, 0.10];
+            inactiveFace = [0.55, 0.62, 0.70];
+            inactiveEdge = [0.30, 0.36, 0.42];
+            inactiveRing = [0.45, 0.52, 0.60];
+
+            % Fading robot trail
+            ptsRobot = anim.trailRobot;
+            ptsRobot = ptsRobot(:, all(isfinite(ptsRobot), 1));
+            if ~isempty(ptsRobot)
+                nPts = size(ptsRobot, 2);
+                set(anim.handles.robotTrail, ...
+                    'XData', ptsRobot(1, :), 'YData', ptsRobot(2, :), ...
+                    'SizeData', 18 * ones(1, nPts), ...
+                    'CData', Simulator.fadingTrailColors([0.10, 0.35, 0.90], nPts));
+            end
+
+            % Fading obstacle trails and live obstacle rings/circles
+            for i = 1:M
+                cx = centers(1, i);
+                cy = centers(2, i);
+                r = radii(i);
+                rEff = r + rEffAdd;
+                rInfl = r + rInflAdd;
+
+                ptsObs = reshape(anim.trailObstacles(:, i, :), 2, anim.trailLength);
+                ptsObs = ptsObs(:, all(isfinite(ptsObs), 1));
+                if ~isempty(ptsObs)
+                    nPts = size(ptsObs, 2);
+                    if active(i)
+                        trailBase = [0.90, 0.45, 0.10];
+                    else
+                        trailBase = [0.45, 0.52, 0.60];
+                    end
+                    set(anim.handles.obstacleTrails(i), ...
+                        'XData', ptsObs(1, :), 'YData', ptsObs(2, :), ...
+                        'SizeData', 16 * ones(1, nPts), ...
+                        'CData', Simulator.fadingTrailColors(trailBase, nPts));
+                end
+
+                if active(i)
+                    faceColor = activeFace;
+                    edgeColor = activeEdge;
+                    ringColor = activeRing;
+                    ringWidth = 1.8;
+                    set(anim.handles.influenceRings(i), 'Visible', 'on', ...
+                        'XData', cx + rInfl * anim.unitX, ...
+                        'YData', cy + rInfl * anim.unitY, ...
+                        'Color', [0.95, 0.68, 0.25], 'LineWidth', 0.9);
+                else
+                    faceColor = inactiveFace;
+                    edgeColor = inactiveEdge;
+                    ringColor = inactiveRing;
+                    ringWidth = 1.1;
+                    set(anim.handles.influenceRings(i), 'Visible', 'off');
+                end
+
+                set(anim.handles.obstacleBodies(i), ...
+                    'XData', cx + r * anim.unitX, ...
+                    'YData', cy + r * anim.unitY, ...
+                    'FaceColor', faceColor, 'EdgeColor', edgeColor);
+                set(anim.handles.inflatedRings(i), ...
+                    'XData', cx + rEff * anim.unitX, ...
+                    'YData', cy + rEff * anim.unitY, ...
+                    'Color', ringColor, 'LineWidth', ringWidth);
+            end
+
+            % Robot body, estimate marker, and look-ahead geometry
+            set(anim.handles.robotBody, ...
+                'XData', pTrue(1) + rRobot * anim.unitX, ...
+                'YData', pTrue(2) + rRobot * anim.unitY);
+            set(anim.handles.xHat, 'XData', pHat(1), 'YData', pHat(2));
+            set(anim.handles.lookaheadLine, ...
+                'XData', [pHat(1), pLa(1)], 'YData', [pHat(2), pLa(2)]);
+            set(anim.handles.lookaheadMarker, 'XData', pLa(1), 'YData', pLa(2));
+
+            % Guidance thought-process arrows from p_hat
+            uLos = obj.history.guidanceULos(:, stepIdx);
+            fRep = obj.history.guidanceFRep(:, stepIdx);
+            fTan = obj.history.guidanceFTan(:, stepIdx);
+            uBlend = obj.history.guidanceUBlend(:, stepIdx);
+            sArrow = anim.arrowScale;
+
+            set(anim.handles.qLos, 'XData', pHat(1), 'YData', pHat(2), ...
+                'UData', sArrow * uLos(1), 'VData', sArrow * uLos(2));
+            if hypot(fRep(1), fRep(2)) > 1e-12
+                set(anim.handles.qRep, 'XData', pHat(1), 'YData', pHat(2), ...
+                    'UData', sArrow * fRep(1), 'VData', sArrow * fRep(2));
+            else
+                set(anim.handles.qRep, 'XData', pHat(1), 'YData', pHat(2), ...
+                    'UData', 0.0, 'VData', 0.0);
+            end
+            if hypot(fTan(1), fTan(2)) > 1e-12
+                set(anim.handles.qTan, 'XData', pHat(1), 'YData', pHat(2), ...
+                    'UData', sArrow * fTan(1), 'VData', sArrow * fTan(2));
+            else
+                set(anim.handles.qTan, 'XData', pHat(1), 'YData', pHat(2), ...
+                    'UData', 0.0, 'VData', 0.0);
+            end
+            set(anim.handles.qBlend, 'XData', pHat(1), 'YData', pHat(2), ...
+                'UData', sArrow * uBlend(1), 'VData', sArrow * uBlend(2));
+
+            % On-plot HUD
+            minClear = obj.history.minClearance(stepIdx);
+            if isfinite(minClear)
+                clearStr = sprintf('%.3f m', minClear);
+            else
+                clearStr = 'N/A';
+            end
+            nActive = nnz(active);
+            if nActive > 0
+                modeStr = 'AVOIDING';
+            else
+                modeStr = 'NOMINAL LOS';
+            end
+            hudStr = sprintf(['t = %6.2f s\n', ...
+                'min clearance = %s\n', ...
+                'active obstacles = %d / %d\n', ...
+                'T_cmd = %6.2f N\n', ...
+                'mode = %s'], ...
+                obj.history.t(stepIdx), clearStr, nActive, M, ...
+                obj.history.T_cmd(stepIdx), modeStr);
+            set(anim.handles.hud, 'String', hudStr);
+
+            drawnow limitrate;
+            if anim.saveGif
+                frame = getframe(anim.fig);
+                [imInd, cmap] = rgb2ind(frame.cdata, 256);
+                if gifFirst
+                    imwrite(imInd, cmap, anim.gifFilename, 'gif', ...
+                        'LoopCount', Inf, 'DelayTime', anim.gifDelay);
+                    gifFirst = false;
+                else
+                    imwrite(imInd, cmap, anim.gifFilename, 'gif', ...
+                        'WriteMode', 'append', 'DelayTime', anim.gifDelay);
+                end
+            end
+            if anim.pauseDt > 0
+                pause(anim.pauseDt);
+            end
+        end
+
         function trimHistory(obj, nKeep)
             fields = fieldnames(obj.history);
             for i = 1:numel(fields)
@@ -1173,6 +1602,93 @@ classdef Simulator < handle
     end
 
     methods (Static, Access = private)
+        function cfg = parseAnimationConfig(config)
+            % parseAnimationConfig Validates config.animation with safe defaults.
+            defaults = struct( ...
+                'enabled', false, ...
+                'frame_stride', 10, ...
+                'pause_dt', 0.02, ...
+                'save_gif', false, ...
+                'gif_filename', 'obstacle_avoidance_guidance.gif', ...
+                'trail_length', 150);
+            if ~isfield(config, 'animation')
+                cfg = defaults;
+                return;
+            end
+
+            raw = config.animation;
+            if ~(isstruct(raw) && isscalar(raw))
+                error('PIDProject:Simulator:InvalidAnimationConfig', ...
+                    'config.animation must be a scalar struct.');
+            end
+            requiredFields = fieldnames(defaults);
+            for i = 1:numel(requiredFields)
+                if ~isfield(raw, requiredFields{i})
+                    error('PIDProject:Simulator:InvalidAnimationConfig', ...
+                        'config.animation is missing required field: %s', ...
+                        requiredFields{i});
+                end
+            end
+
+            enabled = raw.enabled;
+            if ~(isscalar(enabled) && (islogical(enabled) || isnumeric(enabled)) && ...
+                    ismember(double(enabled), [0.0, 1.0]))
+                error('PIDProject:Simulator:InvalidAnimationConfig', ...
+                    'config.animation.enabled must be a logical scalar.');
+            end
+            frameStride = raw.frame_stride;
+            if ~(isnumeric(frameStride) && isreal(frameStride) && ...
+                    isscalar(frameStride) && isfinite(frameStride) && ...
+                    frameStride >= 1 && frameStride == floor(frameStride))
+                error('PIDProject:Simulator:InvalidAnimationConfig', ...
+                    'config.animation.frame_stride must be a positive integer.');
+            end
+            pauseDt = raw.pause_dt;
+            if ~(isnumeric(pauseDt) && isreal(pauseDt) && isscalar(pauseDt) && ...
+                    isfinite(pauseDt) && pauseDt >= 0)
+                error('PIDProject:Simulator:InvalidAnimationConfig', ...
+                    'config.animation.pause_dt must be a finite non-negative scalar [s].');
+            end
+            saveGif = raw.save_gif;
+            if ~(isscalar(saveGif) && (islogical(saveGif) || isnumeric(saveGif)) && ...
+                    ismember(double(saveGif), [0.0, 1.0]))
+                error('PIDProject:Simulator:InvalidAnimationConfig', ...
+                    'config.animation.save_gif must be a logical scalar.');
+            end
+            gifFilename = raw.gif_filename;
+            if ~((ischar(gifFilename) && isrow(gifFilename)) || ...
+                    (isstring(gifFilename) && isscalar(gifFilename)))
+                error('PIDProject:Simulator:InvalidAnimationConfig', ...
+                    'config.animation.gif_filename must be a char row vector or string scalar.');
+            end
+            gifFilename = char(gifFilename);
+            if isempty(strtrim(gifFilename))
+                error('PIDProject:Simulator:InvalidAnimationConfig', ...
+                    'config.animation.gif_filename must be non-empty.');
+            end
+            trailLength = raw.trail_length;
+            if ~(isnumeric(trailLength) && isreal(trailLength) && ...
+                    isscalar(trailLength) && isfinite(trailLength) && ...
+                    trailLength >= 1 && trailLength == floor(trailLength))
+                error('PIDProject:Simulator:InvalidAnimationConfig', ...
+                    'config.animation.trail_length must be a positive integer.');
+            end
+
+            cfg = struct( ...
+                'enabled', logical(enabled), ...
+                'frame_stride', double(frameStride), ...
+                'pause_dt', double(pauseDt), ...
+                'save_gif', logical(saveGif), ...
+                'gif_filename', gifFilename, ...
+                'trail_length', double(trailLength));
+        end
+
+        function rgb = fadingTrailColors(baseColor, n)
+            % fadingTrailColors Returns n RGB rows fading from light to baseColor.
+            alpha = linspace(0.08, 0.95, n).';
+            rgb = 1.0 - alpha .* (1.0 - baseColor(:).');
+        end
+
         function fig = createFigure(figTitle, figIdx)
             % createFigure Creates a consistently styled standalone figure window.
             offset = 30 * (figIdx - 1);
