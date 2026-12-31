@@ -1,6 +1,6 @@
 % main Root entry script for the 2D Differential-Drive Robot simulation.
 % Initializes paths relative to this script, loads configuration, instantiates
-% the spline path, guidance law, controller, control allocator, robot plant,
+% the path planner, guidance law, controller, control allocator, robot plant,
 % noisy strapdown IMU sensor, range-bearing beacon sensor, multilateration
 % estimator, beacon-aided EKF, obstacle field, and simulator orchestrator,
 % executes the closed-loop run with estimated-state feedback, and leaves all
@@ -16,7 +16,14 @@ try
     config = init_robot_params();
 
     % 2. Instantiate Components
-    path = SplinePath2D(config.path.waypoints, config.path.ds, config.debug);
+    planner = AStarPlanner2D(config.planner, config.obstacles.robot_radius);
+    if planner.enabled
+        config.robot.x0(1:2) = planner.start_pos;
+        config.ekf.x0_hat(1:2) = planner.start_pos;
+        path = planner;
+    else
+        path = SplinePath2D(config.path.waypoints, config.path.ds, config.debug);
+    end
     guidance = GuidanceController(config.guidance, config.obstacles);
     controller = ThrustThetaController(config.control);
     allocator = ControlAllocator(config.robot);
@@ -34,6 +41,7 @@ try
     % 4. Run Simulation & Export Telemetry to Base Workspace
     sim.run();
     results = sim.getHistory();
+    path = sim.getActivePath();
 
     if config.debug
         fprintf('[main] 2D differential-drive path-following simulation finished successfully.\n');

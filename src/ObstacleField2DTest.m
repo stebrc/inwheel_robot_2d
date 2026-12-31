@@ -390,7 +390,7 @@ classdef ObstacleField2DTest < matlab.unittest.TestCase
                 testCase
             end
             config = init_robot_params();
-            testCase.verifyEqual(config.obstacles.method, 'vo');
+            testCase.verifyEqual(config.obstacles.method, 'apf');
             for method = ["vo", "apf"]
                 config.obstacles.method = method;
                 guidance = GuidanceController(config.guidance, config.obstacles);
@@ -418,6 +418,7 @@ classdef ObstacleField2DTest < matlab.unittest.TestCase
                 testCase
             end
             config = init_robot_params();
+            config.obstacles.method = 'vo';
             config.obstacles.vo_dt_fd = 0.1;
             guidance = GuidanceController(config.guidance, config.obstacles);
             path = SplinePath2D([0.0, 0.0; 25.0, 0.0], 0.05, false);
@@ -448,6 +449,7 @@ classdef ObstacleField2DTest < matlab.unittest.TestCase
                 testCase
             end
             config = init_robot_params();
+            config.obstacles.method = 'vo';
             path = SplinePath2D([0.0, 0.0; 10.0, 0.0], 0.05, false);
             snapshot = struct('centers', [3.0; 1.50], 'radii', 0.4);
             buffered = GuidanceController(config.guidance, config.obstacles);
@@ -471,6 +473,7 @@ classdef ObstacleField2DTest < matlab.unittest.TestCase
                 testCase
             end
             config = init_robot_params();
+            config.obstacles.method = 'vo';
             config.obstacles.vo_num_angles = 1;
             guidance = GuidanceController(config.guidance, config.obstacles);
             path = SplinePath2D([0.0, 0.0; 10.0, 0.0], 0.05, false);
@@ -519,6 +522,7 @@ classdef ObstacleField2DTest < matlab.unittest.TestCase
                 testCase
             end
             config = init_robot_params();
+            config.obstacles.method = 'vo';
             config.debug = false;
             config.terminal.plot = false;
             config.animation.enabled = false;

@@ -1,10 +1,9 @@
 classdef GuidanceController < handle
     % GuidanceController Look-ahead / Line-of-Sight (LOS) path-following guidance.
     %
-    % Maps the current robot state [x; y; psi; u; v; r] and a SplinePath2D object
-    % into high-level commands [T_cmd; theta_cmd] ([N]; [rad]):
+    % Maps the robot state and a spline or polyline route to [T_cmd; theta_cmd].
     %
-    %   1. Project robot position onto spline -> (p_closest, s_closest, e_y).
+    %   1. Project the robot position onto the route.
     %   2. Look-ahead target at s_la = min(s_closest + L_d, s_total).
     %   3. LOS / pure-pursuit heading command:
     %        theta_cmd = atan2(y_la - y, x_la - x)  [rad]
@@ -222,9 +221,14 @@ classdef GuidanceController < handle
             arguments
                 obj
                 state (6,1) double {mustBeFinite}
-                path (1,1) SplinePath2D
+                path (1,1)
                 obstacleSnapshot (1,1) struct = struct()
                 dt (1,1) double {mustBeReal} = NaN
+            end
+
+            isPolyline = isa(path, 'PolylinePath2D');
+            if ~isPolyline && ~isa(path, 'SplinePath2D')
+                error('PIDProject:Guidance:InvalidPath', 'Path must be a PolylinePath2D or SplinePath2D.');
             end
 
             hasDt = ~isnan(dt);
@@ -253,13 +257,13 @@ classdef GuidanceController < handle
             end
 
             pos = state(1:2);
-            if obj.hasStarted
+            if obj.hasStarted && ~isPolyline
                 sHint = obj.lastArcLength;
             else
                 sHint = NaN;
             end
 
-            % Project current position onto spline
+            % Project current position onto the active route
             [pClosest, sClosest, eY] = path.projectClosestPoint(pos, sHint);
             [~, ~, thetaP, kappaClosest] = path.evaluate(sClosest);
 
@@ -431,6 +435,34 @@ classdef GuidanceController < handle
                 end
             else
                 obj.previousVoDirection = zeros(2, 0);
+            end
+            if isPolyline
+                positionError = norm(pos - path.endPose(1:2));
+                alignGoal = positionError <= path.goalPosTol;
+                yawError = ThrustThetaController.wrapAngleToPi(state(3) - path.endPose(3));
+                goalReached = alignGoal && abs(yawError) <= path.goalYawTol;
+                if alignGoal
+                    TCmd = 0.0;
+                    thetaCmd = path.endPose(3);
+                    uLos = [cos(thetaCmd); sin(thetaCmd)];
+                    fRepTotal = zeros(2, 1);
+                    fTanTotal = zeros(2, 1);
+                    obstacleHeadingOffset = 0.0;
+                else
+                    TCmd = TCmd * max(0, cos(thetaCmd - state(3)));
+                    if nearEnd && dGoal < 2.5
+                        % Slow before entering the pose tolerance so the chassis
+                        % does not coast through it during the zero-thrust pivot.
+                        targetSpeed = min(0.9, max(0.12, dGoal - 0.75 * path.goalPosTol));
+                        TCmd = min(TCmd, 18.0 * (targetSpeed - state(4)));
+                        if dGoal <= path.goalPosTol && norm(pGoal - path.endPose(1:2)) > 1e-9
+                            % A snapped goal is temporary. Wait for a clear route
+                            % to the requested pose rather than declaring arrival.
+                            TCmd = min(0.0, -18.0 * state(4));
+                        end
+                    end
+                end
+                dGoal = positionError;
             end
             uBlend = [cos(thetaCmd); sin(thetaCmd)];
 

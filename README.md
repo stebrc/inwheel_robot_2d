@@ -6,11 +6,11 @@
 
 ![Guidance Thought Process Animation](obstacle_avoidance_guidance.gif)
 
-This project models, guides, allocates, controls, and simulates a **2D planar differential-drive robot with in-wheel motors**. Discrete 2D waypoints are interpolated into a smooth $`C^2`$ arc-length-parameterized cubic spline (`SplinePath2D`). A look-ahead / Line-of-Sight (LOS) guidance controller (`GuidanceController`) computes thrust magnitude $`T_{\text{cmd}}`$ [N] and desired heading $`\theta_{\text{cmd}}`$ [rad] commands, which feed a wrapped-angle PID controller with anti-windup (`ThrustThetaController`), a differential-drive control allocator (`ControlAllocator`), and 4th-order Runge-Kutta (RK4) rigid-body dynamics (`InWheelRobot2D`).
+This project models, guides, allocates, controls, and simulates a **2D planar differential-drive robot with in-wheel motors**. A snapshot-based A* planner produces a polyline from a configurable start position to an end pose. A look-ahead / Line-of-Sight (LOS) guidance controller (`GuidanceController`) computes thrust magnitude $`T_{\text{cmd}}`$ [N] and desired heading $`\theta_{\text{cmd}}`$ [rad] commands, which feed a wrapped-angle PID controller with anti-windup (`ThrustThetaController`), a differential-drive control allocator (`ControlAllocator`), and 4th-order Runge-Kutta (RK4) rigid-body dynamics (`InWheelRobot2D`).
 
 The closed loop also includes a noisy strapdown 2D IMU sensor model (`IMUSensor2D`), a configurable fixed beacon array (`RangeBearingSensor2D`), a weighted nonlinear least-squares multilateration estimator (`MultilaterationEstimator`), and a 6-state Extended Kalman Filter (`KalmanFilter2D`). IMU prediction runs at every time step, producing IMU-only dead reckoning that naturally drifts. When `config.beacons.enabled = true`, the EKF is periodically corrected by a global 2D position fix $`\mathbf{p}_{ml}`$ computed from noisy beacon ranges and body-frame bearings, with an analytically propagated position covariance $`\mathbf{R}_{pos}`$ (not a hardcoded constant) applied through the Joseph-form update `KalmanFilter2D.updatePosition`. Setting `config.beacons.enabled = false` isolates the drifting IMU-only dead-reckoning baseline so both modes can be compared directly. `GuidanceController` and `ThrustThetaController` consume the estimated state $`\hat{\mathbf{x}}`$ when `config.ekf.enabled = true` (or the true state $`\mathbf{x}_{\mathrm{true}}`$ when disabled for nominal comparison), closing the loop on the estimate.
 
-The closed loop supports static and moving circular obstacles (`ObstacleField2D`). Guidance uses only snapshots of obstacle centers and radii. Select velocity obstacles (VO, the project default) or artificial potential fields (APF) with `config.obstacles.method`. Both modes log the guidance vectors for the live guidance animation alongside obstacle centers, true minimum clearance, and collision flags.
+The closed loop supports static and moving circular obstacles (`ObstacleField2D`). Guidance uses only snapshots of obstacle centers and radii. The default artificial potential field (APF) controller provides reactive avoidance between plans. Select `config.obstacles.method = 'vo'` to use velocity obstacles instead. Both modes log the guidance vectors for the live guidance animation alongside obstacle centers, true minimum clearance, and collision flags.
 
 The codebase follows MATLAB R2023b+ OOP engineering standards: strict `arguments` validation, explicit valid defaults on all constrained `classdef` properties, custom error identifiers, SI physical units, decoupled configuration, optional diagnostic plots, and `matlab.unittest.TestCase` verification—using **only base MATLAB** (no Curve Fitting, Mapping, or Optimization Toolboxes required).
 
@@ -51,6 +51,39 @@ I_z \dot{r} = \frac{L}{2}(F_R - F_L) - c_r r
 ```
 
 where $`m > 0`$ is mass [kg], $`I_z > 0`$ is yaw inertia [kg·m²], $`L > 0`$ is wheel track width [m], $`c_u, c_v \ge 0`$ are linear damping coefficients [N·s/m], and $`c_r \ge 0`$ is yaw damping [N·m·s/rad].
+
+### Snapshot-Based A* Planning
+
+Set the start position and end pose in `config.planner.start_pos` and `config.planner.end_pose` in `mdl/init_robot_params.m`. The planner and reactive guidance consume snapshots of obstacle centers and radii. Online replanning starts from the current feedback position, which is the EKF position when enabled.
+
+| Setting in `config.planner` | Default | Description |
+| --- | --- | --- |
+| `enabled` | `true` | Use A* in `main`. Turn it off to run the legacy spline. |
+| `mode` | `'online'` | Use `'offline'` for a single initial plan. Online mode also responds to an obstructed remaining route and replans on the configured schedule. |
+| `start_pos` | `[0; 0]` m | Initial robot position |
+| `end_pose` | `[24; 4; 0]` | Goal position in meters and heading in radians |
+| `grid_bounds` | `[-4; 28; -4; 12]` m | Minimum and maximum coordinates along each axis |
+| `resolution` | `0.40` m | Square grid cell width |
+| `replan_period` | `0.50` s | Online periodic replan interval |
+| `smooth_path` | `true` | Prune grid waypoints with clear line-of-sight shortcuts |
+| `goal_pos_tol` | `0.35` m | Goal position tolerance |
+| `goal_yaw_tol` | `deg2rad(5)` | Goal heading tolerance |
+| `inflate_margin` | `0.60` m | Planner inflation beyond obstacle and robot radii |
+
+A cell is occupied if its square intersects an inflated obstacle disk. The octile heuristic uses grid index differences $\Delta i$ and $\Delta j$ and cell width $\rho$.
+
+$$
+\begin{aligned}
+R_{\mathrm{plan},i} &= r_i + r_{\mathrm{robot}} + \delta_{\mathrm{inflate}}, \\
+h &= \rho\left(\max(|\Delta i|,|\Delta j|) + (\sqrt{2}-1)\min(|\Delta i|,|\Delta j|)\right).
+\end{aligned}
+$$
+
+The search forbids a diagonal move if either adjacent orthogonal cell is occupied. Smoothing keeps straight segments clear of occupied cells and inflated disks. Blocked endpoints snap to the nearest free cell, and reachable exact endpoints are retained when their grid connectors are clear. A failed initial plan raises `AStarPlanner2D:NoPathFound` in the simulator. After a failed online replan, the simulator suppresses positive thrust while waiting for the next successful plan.
+
+Guidance projects the feedback position onto the active polyline and evaluates a look-ahead point at station $s^\star = \min(s_{\mathrm{closest}} + L_d, s_{\mathrm{total}})$. It slows before reaching the terminal position tolerance, then commands zero thrust and the requested heading. Arrival requires both the position tolerance and the wrapped yaw tolerance relative to the requested pose, including when a planner endpoint had to be snapped.
+
+The live animation updates the route in place. The obstacle trajectory plot shows the last active route, the configured start, and the end heading arrow. `results.planner.attempts` records each timestamp, trigger, planning time, expanded node count, success flag, and route snapshot. `results.planner.summary` reports initial and final active route lengths, distance traveled, replan totals and mean time, final true and feedback pose errors, minimum true clearance, and the number of simulation samples in collision. Run `main` with each mode to compare the summaries.
 
 ### Two-Pass Arc-Length Cubic Spline (`SplinePath2D`)
 
@@ -303,7 +336,7 @@ d_{\mathrm{clear},i} &= \|\hat{\mathbf{p}} - \mathbf{c}_i\|_2 - R_{\mathrm{eff},
 
 #### Velocity obstacles (`'vo'`)
 
-Set `config.obstacles.method = 'vo'` (the default) or `'apf'` in `mdl/init_robot_params.m` to compare the modes with the same path, obstacles, and estimator. VO assumes constant velocity over the look-ahead horizon $H$. The obstacle velocity estimate starts at zero and uses the simulation time step, or `config.obstacles.vo_dt_fd` if a caller omits it.
+Set `config.obstacles.method = 'vo'` or `'apf'` (the default) in `mdl/init_robot_params.m` to compare the modes with the same path, obstacles, and estimator. VO assumes constant velocity over the look-ahead horizon $H$. The obstacle velocity estimate starts at zero and uses the simulation time step, or `config.obstacles.vo_dt_fd` if a caller omits it.
 
 The nominal velocity is $v_{\mathrm{cruise}}\mathbf{u}_{\mathrm{los}}$. Set the nominal straight-line speed with `config.guidance.v_cruise` (default 4 m/s, computed as nominal thrust divided by surge damping in the project configuration). VO samples headings around LOS and multiplies the cruise speed by each configured speed fraction. The nominal thrust retains the curvature, cross-track, and goal factors.
 
@@ -458,9 +491,11 @@ K = \frac{1}{2} m (u^2 + v^2) + \frac{1}{2} I_z r^2
 
 ```mermaid
 flowchart TD
-    WP["Waypoints"] --> PATH["SplinePath2D"]
+    WP["Start and end pose"] --> ASTAR["AStarPlanner2D"]
+    ASTAR --> PATH["PolylinePath2D"]
     PATH --> GUID["GuidanceController"]
-    OBS["ObstacleField2D"] -->|Centers and radii| GUID
+    OBS["ObstacleField2D"] -->|Centers and radii| ASTAR
+    OBS -->|Centers and radii| GUID
     GUID -->|Thrust and heading| CTRL["ThrustThetaController"]
     CTRL -->|Force and torque| ALLOC["ControlAllocator"]
     ALLOC -->|Wheel thrusts| ROBOT["InWheelRobot2D"]
@@ -470,6 +505,7 @@ flowchart TD
     IMU -->|Prediction| EKF["KalmanFilter2D"]
     ML -->|Position correction| EKF
     EKF -->|Estimated state| GUID
+    EKF -->|Estimated position| ASTAR
     EKF --> CTRL
 ```
 
@@ -478,10 +514,12 @@ With the EKF disabled, guidance and the heading controller use the true state.
 clearance, and guidance vectors for the diagnostic plots and live animation.
 
 - [`main.m`](main.m) — Root entry point (dynamic addpath, wiring, guided run)
-- [`init_robot_params.m`](mdl/init_robot_params.m) — Config: robot, control, path, guidance, sim, imu, ekf, beacons, obstacles, animation, flags
+- [`init_robot_params.m`](mdl/init_robot_params.m) — Robot, planner, guidance, simulation, sensors, obstacle, and visualization settings
 
 ### Simulation classes
 
+- [`AStarPlanner2D.m`](src/AStarPlanner2D.m) — Occupancy grid, A* search, and line-of-sight shortcuts
+- [`PolylinePath2D.m`](src/PolylinePath2D.m) — Arc-length projection and look-ahead along planned routes
 - [`SplinePath2D.m`](src/SplinePath2D.m) — Two-pass C² arc-length cubic spline, projection & look-ahead
 - [`GuidanceController.m`](src/GuidanceController.m) — LOS guidance, curvature slowdown, reactive avoidance & thought-vector diagnostics
 - [`ThrustThetaController.m`](src/ThrustThetaController.m) — Wrapped-angle heading PID & speed PID with anti-windup
@@ -613,7 +651,7 @@ The defaults are defined in [`mdl/init_robot_params.m`](mdl/init_robot_params.m)
 | Field | Type / Size | Default | Units | Description |
 | --- | --- | --- | --- | --- |
 | `config.obstacles.enabled` | `(1,1) logical` | `true` | — | Enables static/factory-repetitive obstacle avoidance |
-| `config.obstacles.method` | char or scalar string | `'vo'` | — | Selects velocity obstacles or artificial potential fields (`'apf'`) |
+| `config.obstacles.method` | char or scalar string | `'apf'` | — | Selects artificial potential fields or velocity obstacles (`'vo'`) |
 | `config.obstacles.vo_time_horizon` | positive scalar double | `5.0` | s | Closest-approach prediction horizon |
 | `config.obstacles.vo_num_angles` | positive integer | `37` | — | Heading samples across the full circle with LOS always included |
 | `config.obstacles.vo_speed_scales` | double row vector in [0, 1] | `[0, 0.35, 0.65, 1]` | — | Candidate fractions of cruise speed |
@@ -668,11 +706,11 @@ main
 
 Because `main.m` runs as a script starting with `close all; clear; clc;`, all objects and logged telemetry (`config`, `path`, `guidance`, `controller`, `allocator`, `robot`, `imu`, `ekf`, `beacons`, `mlEstimator`, `obstacles`, `sim`, and `results`) remain in the base workspace after execution.
 
-The script runs the guided S-curve simulation and stops at goal arrival or `t_end`. With `config.terminal.plot = true`, the full configuration opens seven post-run diagnostic windows. All figures start at 1040 × 700 pixels, and MATLAB assigns numbers as the windows open.
+The script runs the guided A* simulation and stops at the requested pose or `t_end`. With `config.terminal.plot = true`, the full configuration opens seven post-run diagnostic windows. All figures start at 1040 × 700 pixels, and MATLAB assigns numbers as the windows open.
 
 | Window | Contents |
 | --- | --- |
-| 2D XY Path Following & Orientation Vectors | Spline, waypoints, goal zone, and actual trajectory with heading and course arrows |
+| 2D XY Path Following & Orientation Vectors | Active path, start and goal pose, and actual trajectory with heading and course arrows |
 | Tracking & Clearance | Angle tracking, sideslip and path curvature, cross-track and heading errors, and minimum obstacle clearance with collision and safety thresholds |
 | Robot Dynamics | Body-frame velocities, wheel thrusts and saturation limits, and kinetic energy |
 | True vs. Estimated Trajectory & Path Degradation | True and estimated paths on equal spatial axes |
@@ -680,11 +718,11 @@ The script runs the guided S-curve simulation and stops at goal arrival or `t_en
 | Beacon Geometry & Multilateration Fixes | Beacon locations, trajectory, fixes, and covariance ellipses on equal spatial axes |
 | 2D XY Obstacle Avoidance Trajectory | Robot path, obstacle travel segments and safety rings, and the closest-approach or collision marker |
 
-**Guidance Thought Process Animation** shows live guidance during `sim.run()` in a single pre-allocated 2D `axis equal` view with fixed limits covering the spline, waypoints, goal zone, and obstacle travel corridors (faint dashed lines). Handles are created once and updated in-place via `XData`/`YData`/`UData`/`VData` (no per-frame `cla`) every `frame_stride` steps: filled physical obstacle circles $`r_i`$, dotted inflated rings $`R_{\mathrm{eff},i}`$, active-only influence rings $`d_{\mathrm{inf}}`$, amber/red active highlighting versus slate-gray inactive styling, true robot body $`\mathbf{x}_{\mathrm{true}}`$, estimate marker $`\hat{\mathbf{x}}`$, fading robot and obstacle trails, look-ahead marker $`\mathbf{p}_{la}`$ with dashed line from $`\hat{\mathbf{p}}`$, and thought-process arrows from $`\hat{\mathbf{p}}`$: blue $`\mathbf{u}_{\mathrm{los}}`$, red $`\mathbf{f}_{\mathrm{rep,total}}`$, magenta $`\mathbf{f}_{\mathrm{tan,total}}`$, and thick green $`\mathbf{u}_{\mathrm{blend}}`$. A short heading tick shows the true chassis orientation. With beacons enabled, the view also shows labeled beacon triangles and holds a translucent marker at the latest valid multilateration fix. A top-left HUD reports time $`t`$ [s], minimum true clearance [m], active obstacle count, $`T_{\mathrm{cmd}}`$ [N], and mode (`NOMINAL LOS` or `AVOIDING`). Set `config.animation.save_gif = true` to export frames to `config.animation.gif_filename` using base-MATLAB `getframe` → `rgb2ind` → `imwrite(..., 'gif', 'WriteMode', 'append')`. Tune playback with `frame_stride`, `pause_dt`, and `trail_length`.
+**Guidance Thought Process Animation** shows live guidance during `sim.run()` in a single pre-allocated 2D `axis equal` view with fixed limits covering the active route, start position, end-pose arrow, and obstacle travel corridors (faint dashed lines). Handles are created once and updated in-place via `XData`/`YData`/`UData`/`VData` (no per-frame `cla`) every `frame_stride` steps: filled physical obstacle circles $`r_i`$, dotted inflated rings $`R_{\mathrm{eff},i}`$, active-only influence rings $`d_{\mathrm{inf}}`$, amber/red active highlighting versus slate-gray inactive styling, true robot body $`\mathbf{x}_{\mathrm{true}}`$, estimate marker $`\hat{\mathbf{x}}`$, fading robot and obstacle trails, look-ahead marker $`\mathbf{p}_{la}`$ with dashed line from $`\hat{\mathbf{p}}`$, and thought-process arrows from $`\hat{\mathbf{p}}`$: blue $`\mathbf{u}_{\mathrm{los}}`$, red $`\mathbf{f}_{\mathrm{rep,total}}`$, magenta $`\mathbf{f}_{\mathrm{tan,total}}`$, and thick green $`\mathbf{u}_{\mathrm{blend}}`$. A short heading tick shows the true chassis orientation. With beacons enabled, the view also shows labeled beacon triangles and holds a translucent marker at the latest valid multilateration fix. A top-left HUD reports time $`t`$ [s], minimum true clearance [m], active obstacle count, $`T_{\mathrm{cmd}}`$ [N], and mode (`NOMINAL LOS` or `AVOIDING`). Set `config.animation.save_gif = true` to export frames to `config.animation.gif_filename` using base-MATLAB `getframe` → `rgb2ind` → `imwrite(..., 'gif', 'WriteMode', 'append')`. Tune playback with `frame_stride`, `pause_dt`, and `trail_length`.
 
 [View an example guidance animation](obstacle_avoidance_guidance.gif) (GIF).
 
-Legacy command-schedule mode shows the trajectory, angle tracking, and dynamics. The minimum-clearance panel and obstacle map appear when obstacles are logged. The estimated trajectory and state estimation windows require an EKF. The multilateration error panel and beacon map require valid beacon fixes. Live guidance animation requires guided mode with obstacles, `config.terminal.plot = true`, and `config.animation.enabled = true`.
+Legacy command-schedule mode shows the trajectory, angle tracking, and dynamics. The minimum-clearance panel and obstacle map appear when obstacles are logged. The estimated trajectory and state estimation windows require an EKF. The multilateration error panel and beacon map require valid beacon fixes. Live guidance animation requires A* guidance or guided spline tracking with obstacles, `config.terminal.plot = true`, and `config.animation.enabled = true`.
 
 ### 2. Run the Full Unit Test Suite
 
@@ -692,7 +730,8 @@ Legacy command-schedule mode shows the trajectory, angle tracking, and dynamics.
 addpath(genpath(pwd));
 results = runtests({'SplinePath2DTest', 'GuidanceTest', 'AllocatorTest', ...
     'ControllerTest', 'Robot2DTest', 'IMUTest', 'RangeBearingSensor2DTest', ...
-    'MultilaterationEstimatorTest', 'KalmanFilter2DTest', 'ObstacleField2DTest'});
+    'MultilaterationEstimatorTest', 'KalmanFilter2DTest', 'ObstacleField2DTest', ...
+    'AStarPlanner2DTest'});
 disp(table(results));
 ```
 
@@ -717,13 +756,14 @@ Analytical pre-flight simulation with identical not-a-knot cubic spline, LOS gui
 ### Obstacle Avoidance Behavior (Default Obstacles Enabled)
 
 - **Default obstacle set:** 1 static circle of radius `0.5 m` directly on the spline at waypoint `[8.0; 2.5]`, plus 2 faster factory-agent circles of radius `0.45 m` crossing the S-curve laterally at `1.4 m/s` (center `[13.0; 6.5]`, direction `[0; 1]`, half-span `2.0 m`, `initial_sign = +1`) and `1.2 m/s` (center `[22.0; 3.0]`, direction `[0; 1]`, half-span `2.0 m`, `initial_sign = -1`). Their back-and-forth periods are `5.71 s` and `6.67 s`, so both agents visibly cycle multiple times during the run. Motion is exact piecewise-constant back-and-forth travel along each fixed direction line with instantaneous sign reversal at $`\pm h_i`$.
-- **APF closed-loop outcome (`method = 'apf'`):** the robot detects each inflated obstacle boundary $`R_{\mathrm{eff},i} = r_i + 0.35 + 0.60 = r_i + 0.95\text{ m}`$ inside the `3.5 m` influence range, applies quartic repulsion with closing-speed boost and emergency pivot-before-drive tapering, selects a consistent tangential detour side, smoothly leaves and rejoins the spline, and reaches the goal before `t_end = 20.0 s` with **zero collisions** and positive true minimum clearance. With the updated defaults (`safety_margin = 0.60 m`, `influence_dist = 3.5 m`, `k_rep = 2.5`, emergency/pivot bands `0.50/0.30 m`, closing boost `1.0 s/m` capped at `3.0`), the closed-loop simulation finishes with the minimum-clearance panel reporting positive minimum clearance and `collisions=0` over the entire run. The nominal no-sensor truth baseline finishes near `t ≈ 18.6 s` with minimum true clearance near `0.9 m`, while the beacon-aided EKF run in APF mode remains collision-free and reaches the goal before `20 s`. Setting `config.obstacles.enabled = false` isolates the nominal no-obstacle tracking response (`max |e_y| ≈ 0.20 m`).
+- **Legacy spline APF benchmark (`planner.enabled = false`):** the robot detects each inflated obstacle boundary $`R_{\mathrm{eff},i} = r_i + 0.35 + 0.60 = r_i + 0.95\text{ m}`$ inside the `3.5 m` influence range, applies quartic repulsion with closing-speed boost and emergency pivot-before-drive tapering, selects a consistent tangential detour side, smoothly leaves and rejoins the spline, and reaches the goal before `t_end = 20.0 s` with **zero collisions** and positive true minimum clearance. With the updated defaults (`safety_margin = 0.60 m`, `influence_dist = 3.5 m`, `k_rep = 2.5`, emergency/pivot bands `0.50/0.30 m`, closing boost `1.0 s/m` capped at `3.0`), the closed-loop simulation finishes with the minimum-clearance panel reporting positive minimum clearance and `collisions=0` over the entire run. The nominal no-sensor truth baseline finishes near `t ≈ 18.6 s` with minimum true clearance near `0.9 m`, while the beacon-aided EKF run in APF mode remains collision-free and reaches the goal before `20 s`. Setting `config.obstacles.enabled = false` isolates the nominal no-obstacle tracking response (`max |e_y| ≈ 0.20 m`).
 - **Law-agnostic interface:** `GuidanceController.compute` accepts only a snapshot containing `centers` (`2xM`) and `radii` (`1xM`) plus optional `dt` for finite-difference velocity estimation; passing no snapshot or an empty snapshot reproduces the exact nominal LOS commands, preserving backward compatibility. No obstacle motion law, velocity, direction, or travel span is passed in.
 - **Thought-process vectors:** every guidance call returns `u_los` (`2x1` unit), `f_rep_total` (`2x1`), `f_tan_total` (`2x1`), `u_blend` (`2x1` unit, equal to $`[\cos\theta_{\mathrm{cmd}}; \sin\theta_{\mathrm{cmd}}]`$), `activeMask` (`1xM` logical, uses the selected mode's activation criterion), and `d_clear` (`1xM` [m]); `Simulator` logs them at every step as `guidanceULos`, `guidanceFRep`, `guidanceFTan`, `guidanceUBlend`, `guidanceActiveMask`, `guidanceDClear`, and `guidancePosition`.
 - **APF static straight-path test:** with a single stationary obstacle directly on a straight path from `[0; 0]` to `[10; 0]`, guidance selects a locked tangential side and produces a clear lateral detour (`max |y| > 0.5 m`) with strictly positive minimum clearance, reaches the goal, and logs `obstacleCenters` of size `2x1xN`.
 
 ### Unit Test Coverage
 
+- **`AStarPlanner2DTest`:** straight routes, detours, blocked grids, snapped endpoints, validation, polyline look-ahead, terminal pose alignment, and event-triggered replanning.
 - **`SplinePath2DTest`:** exact waypoint interpolation (`Nx2` and `2xN`), collinear straight-line invariants (`kappa = 0`, constant heading), CCW/CW circular arc curvature (`±1/R` within `5e-3`), closest-point projection & cross-track error sign, look-ahead clamping, and validation errors (`InsufficientWaypoints`, `DuplicateWaypoints`, `InvalidLookahead`).
 - **`GuidanceTest`:** LOS bearing alignment on/off path, zero cross-track error on-path, exact curvature slowdown formula, thrust taper inside `r_goal` down to `0 N` at goal, optional cross-track scaling, error handling (`MissingConfig`, `InvalidLookahead`, `InvalidValue`, `InvalidGuidanceConfig`), and full end-to-end guided simulation (nominal truth feedback).
 - **`IMUTest`:** zero-noise/zero-bias exact analytical body accelerations including the $`u r`$ centripetal coupling, bias injection, deterministic seeded noise and stream reset, and validation error identifiers.

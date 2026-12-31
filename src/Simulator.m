@@ -56,10 +56,11 @@ classdef Simulator < handle
 
     properties (Access = private)
         config struct = struct()
-        robot InWheelRobot2D
-        allocator ControlAllocator
-        controller ThrustThetaController
-        path SplinePath2D = SplinePath2D.empty(0, 0)
+        robot InWheelRobot2D = InWheelRobot2D.empty(0, 0)
+        allocator ControlAllocator = ControlAllocator.empty(0, 0)
+        controller ThrustThetaController = ThrustThetaController.empty(0, 0)
+        path = SplinePath2D.empty(0, 0)
+        planner AStarPlanner2D = AStarPlanner2D.empty(0, 0)
         guidance GuidanceController = GuidanceController.empty(0, 0)
         imu IMUSensor2D = IMUSensor2D.empty(0, 0)
         ekf KalmanFilter2D = KalmanFilter2D.empty(0, 0)
@@ -79,8 +80,7 @@ classdef Simulator < handle
     methods
         function obj = Simulator(config, robot, allocator, controller, path, guidance, imu, ekf, beacons, mlEstimator, obstacles)
             % Simulator Constructor.
-            % Optional arguments path (SplinePath2D) and guidance (GuidanceController)
-            % enable closed-loop spline path following when both are supplied.
+            % A SplinePath2D or AStarPlanner2D and a GuidanceController enable path following.
             % Optional arguments imu (IMUSensor2D) and ekf (KalmanFilter2D)
             % enable noisy-IMU EKF closed loop when both are supplied.
             % Optional arguments beacons (RangeBearingSensor2D) and mlEstimator
@@ -94,7 +94,7 @@ classdef Simulator < handle
                 robot (1,1) InWheelRobot2D
                 allocator (1,1) ControlAllocator
                 controller (1,1) ThrustThetaController
-                path SplinePath2D = SplinePath2D.empty(0, 0)
+                path = SplinePath2D.empty(0, 0)
                 guidance GuidanceController = GuidanceController.empty(0, 0)
                 imu IMUSensor2D = IMUSensor2D.empty(0, 0)
                 ekf KalmanFilter2D = KalmanFilter2D.empty(0, 0)
@@ -105,15 +105,22 @@ classdef Simulator < handle
 
             hasPath = ~isempty(path);
             hasGuidance = ~isempty(guidance);
-            if hasPath ~= hasGuidance
+            isPlanner = isa(path, 'AStarPlanner2D');
+            if hasPath ~= hasGuidance || (~isPlanner && ~isa(path, 'SplinePath2D'))
                 error('PIDProject:Simulator:InvalidGuidanceConfig', ...
-                    'Both path (SplinePath2D) and guidance (GuidanceController) must be provided together.');
+                    'Path following requires a SplinePath2D or AStarPlanner2D and a GuidanceController.');
             end
             if hasPath && (~isscalar(path) || ~isscalar(guidance))
                 error('PIDProject:Simulator:InvalidGuidanceConfig', ...
                     'path and guidance must each be scalar objects.');
             end
             obj.useGuidance = hasPath && hasGuidance;
+            if isPlanner
+                if ~path.enabled
+                    error('PIDProject:Simulator:InvalidGuidanceConfig', 'The supplied A* planner must be enabled.');
+                end
+                obj.planner = path;
+            end
 
             hasImuArg = ~isempty(imu);
             hasEkfArg = ~isempty(ekf);
@@ -237,7 +244,9 @@ classdef Simulator < handle
             obj.robot = robot;
             obj.allocator = allocator;
             obj.controller = controller;
-            obj.path = path;
+            if ~isPlanner
+                obj.path = path;
+            end
             obj.guidance = guidance;
 
             % Pre-allocate simulation history buffers
@@ -313,16 +322,6 @@ classdef Simulator < handle
                 obj.guidance.reset();
             end
 
-            if debugEnabled
-                if obj.useGuidance
-                    fprintf('[Simulator] Starting guided simulation: path=%.2f m, L_d=%.2f m, t_end=%.2f s, dt=%.3f s\n', ...
-                        obj.path.totalLength, obj.guidance.L_d, tEnd, dt);
-                else
-                    fprintf('[Simulator] Starting 2D robot simulation: t_end=%.2f s, dt=%.3f s, steps=%d\n', ...
-                        tEnd, dt, nSteps);
-                end
-            end
-
             if obj.hasIMU
                 obj.imu.reset();
             end
@@ -334,6 +333,39 @@ classdef Simulator < handle
             end
             if obj.hasObstacles
                 obj.obstacles.reset();
+            end
+
+            usePlanner = ~isempty(obj.planner);
+            online = usePlanner && obj.planner.mode == "online";
+            if usePlanner
+                if isfield(obj.history, 'planner')
+                    obj.history = rmfield(obj.history, 'planner');
+                end
+                if norm(obj.robot.state(1:2) - obj.planner.start_pos) > 1e-9
+                    error('PIDProject:Simulator:InvalidPlannerStart', ...
+                        'Initialize the robot at the configured A* start position before running.');
+                end
+                initialSnapshot = struct();
+                if obj.hasObstacles
+                    initialSnapshot = obj.obstacles.getSnapshot();
+                end
+                planLog = obj.updatePlan(0.0, "initial", obj.planner.start_pos, initialSnapshot);
+                if ~planLog.success
+                    error('AStarPlanner2D:NoPathFound', 'No route connects the initial start and goal.');
+                end
+                waitingForPath = false;
+                previouslyBlocked = false;
+                nextReplan = obj.planner.replan_period;
+            end
+
+            if debugEnabled
+                if obj.useGuidance
+                    fprintf('[Simulator] Starting guided simulation: path=%.2f m, L_d=%.2f m, t_end=%.2f s, dt=%.3f s\n', ...
+                        obj.path.totalLength, obj.guidance.L_d, tEnd, dt);
+                else
+                    fprintf('[Simulator] Starting 2D robot simulation: t_end=%.2f s, dt=%.3f s, steps=%d\n', ...
+                        tEnd, dt, nSteps);
+                end
             end
 
             % Optional live guidance thought-process animation
@@ -442,12 +474,39 @@ classdef Simulator < handle
                 end
                 chi = ThrustThetaController.wrapAngleToPi(psi + beta);
 
+                if online && norm(xFeedback(1:2) - obj.planner.end_pose(1:2)) > obj.planner.goal_pos_tol
+                    blocked = obj.planner.remainingPathBlocked( ...
+                        obj.path.remainingWaypoints(xFeedback(1:2)), obsSnapshot);
+                    due = t + 1e-10 >= nextReplan;
+                    if due || (blocked && ~previouslyBlocked)
+                        trigger = "periodic";
+                        if blocked && ~previouslyBlocked
+                            trigger = "obstruction";
+                        end
+                        attempt = obj.updatePlan(t, trigger, xFeedback(1:2), obsSnapshot);
+                        planLog(end + 1) = attempt; %#ok<AGROW>
+                        waitingForPath = ~attempt.success;
+                        if attempt.success
+                            blocked = obj.planner.remainingPathBlocked( ...
+                                obj.path.remainingWaypoints(xFeedback(1:2)), obsSnapshot);
+                        end
+                        if due
+                            nextReplan = (floor((t + 1e-10) / obj.planner.replan_period) + 1) * ...
+                                obj.planner.replan_period;
+                        end
+                    end
+                    previouslyBlocked = blocked;
+                end
+
                 % High-level command source (consumes x_hat, not x_true)
                 if obj.useGuidance
                     [guidCmd, goalNow, gDiag] = obj.guidance.compute( ...
                         xFeedback, obj.path, obsSnapshot, dt);
                     TCmd = guidCmd(1);
                     thetaCmd = guidCmd(2);
+                    if online && waitingForPath
+                        TCmd = min(TCmd, 0.0);
+                    end
 
                     obj.history.pathTangentAngle(stepIdx) = gDiag.theta_p;
                     obj.history.crossTrackError(stepIdx) = gDiag.e_y;
@@ -461,8 +520,10 @@ classdef Simulator < handle
                     obj.history.guidanceFRep(:, stepIdx) = gDiag.f_rep_total;
                     obj.history.guidanceFTan(:, stepIdx) = gDiag.f_tan_total;
                     obj.history.guidanceUBlend(:, stepIdx) = gDiag.u_blend;
-                    obj.history.guidanceActiveMask(:, stepIdx) = gDiag.activeMask(:);
-                    obj.history.guidanceDClear(:, stepIdx) = gDiag.d_clear(:);
+                    if ~isempty(obsSnapshot.radii)
+                        obj.history.guidanceActiveMask(:, stepIdx) = gDiag.activeMask(:);
+                        obj.history.guidanceDClear(:, stepIdx) = gDiag.d_clear(:);
+                    end
                 else
                     cmdIdx = find(t >= times - 1e-12, 1, 'last');
                     if isempty(cmdIdx)
@@ -598,6 +659,10 @@ classdef Simulator < handle
                 end
             end
 
+            if usePlanner
+                obj.reportPlanning(planLog, xFeedback, reachedGoal);
+            end
+
             if isfield(obj.config, 'terminal') && isstruct(obj.config.terminal) && ...
                     isfield(obj.config.terminal, 'plot') && obj.config.terminal.plot
                 obj.plotDiagnosticFigures();
@@ -611,9 +676,61 @@ classdef Simulator < handle
             end
             history = obj.history;
         end
+
+        function path = getActivePath(obj)
+            % getActivePath Returns the current polyline or legacy spline.
+            arguments
+                obj
+            end
+            path = obj.path;
+        end
     end
 
     methods (Access = private)
+        function attempt = updatePlan(obj, time, trigger, position, snapshot)
+            timer = tic;
+            result = obj.planner.plan(position, obj.planner.end_pose, snapshot);
+            elapsed = 1000 * toc(timer);
+            if result.success
+                obj.path = PolylinePath2D(result.path, obj.planner.end_pose, ...
+                    obj.planner.goal_pos_tol, obj.planner.goal_yaw_tol);
+            end
+            attempt = struct('time', time, 'trigger', trigger, 'compute_ms', elapsed, ...
+                'path', result.path, 'path_length', result.path_length, ...
+                'grid_nodes_expanded', result.grid_nodes_expanded, 'success', result.success);
+        end
+
+        function reportPlanning(obj, attempts, finalFeedback, reachedGoal)
+            goal = obj.planner.end_pose;
+            finalTrue = obj.history.state(1:3, end);
+            replans = attempts(2:end);
+            averageTime = 0.0;
+            if ~isempty(replans)
+                averageTime = mean([replans.compute_ms]);
+            end
+            summary = struct( ...
+                'mode', obj.planner.mode, 'initial_path_length', attempts(1).path_length, ...
+                'final_path_length', obj.path.totalLength, ...
+                'distance_traveled', sum(vecnorm(diff(obj.history.state(1:2, :), 1, 2), 2, 1)), ...
+                'replan_count', numel(replans), ...
+                'successful_replans', nnz([replans.success]), 'avg_replan_ms', averageTime, ...
+                'goal_reached', reachedGoal, ...
+                'final_position_error', norm(finalTrue(1:2) - goal(1:2)), ...
+                'final_heading_error_deg', abs(rad2deg(ThrustThetaController.wrapAngleToPi(finalTrue(3) - goal(3)))), ...
+                'feedback_position_error', norm(finalFeedback(1:2) - goal(1:2)), ...
+                'feedback_heading_error_deg', abs(rad2deg(ThrustThetaController.wrapAngleToPi(finalFeedback(3) - goal(3)))), ...
+                'min_true_clearance', min(obj.history.minClearance), ...
+                'collision_count', nnz(obj.history.collision));
+            obj.history.planner = struct('attempts', attempts, 'summary', summary);
+            fprintf(['[A* %s] Initial/final path %.2f/%.2f m | traveled %.2f m | replans %d (%d successful), mean %.2f ms ', ...
+                '| goal %d | true final position error %.3f m, heading error %.2f deg ', ...
+                '| min true clearance %.3f m, collision samples %d\n'], ...
+                char(summary.mode), summary.initial_path_length, summary.final_path_length, summary.distance_traveled, ...
+                summary.replan_count, summary.successful_replans, summary.avg_replan_ms, ...
+                summary.goal_reached, summary.final_position_error, summary.final_heading_error_deg, ...
+                summary.min_true_clearance, summary.collision_count);
+        end
+
         function anim = initGuidanceAnimation(obj)
             % initGuidanceAnimation Builds the live guidance animation handles once.
             % Static background elements are drawn here; dynamic elements are
@@ -622,21 +739,34 @@ classdef Simulator < handle
                 obj
             end
             anim = [];
-            if ~obj.useGuidance || ~obj.hasObstacles
+            if ~obj.useGuidance || (~obj.hasObstacles && isempty(obj.planner))
                 return;
             end
 
-            snap = obj.obstacles.getSnapshot();
+            snap = struct('centers', zeros(2, 0), 'radii', zeros(1, 0));
+            segments = struct('isMoving', false(1, 0));
+            rRobot = obj.guidance.robot_radius;
+            safetyMargin = obj.guidance.safety_margin;
+            influenceDist = obj.guidance.influence_dist;
+            if obj.hasObstacles
+                snap = obj.obstacles.getSnapshot();
+                segments = obj.obstacles.getTravelSegments();
+                rRobot = obj.obstacles.robotRadius;
+                safetyMargin = obj.obstacles.safetyMargin;
+                influenceDist = obj.obstacles.influenceDist;
+            end
             radii = snap.radii;
             M = numel(radii);
-            if M == 0
+            if M == 0 && isempty(obj.planner)
                 return;
             end
 
             cfgAnim = obj.animationConfig;
             samples = obj.path.getSampledPath();
-            wps = obj.path.waypoints;
-            segments = obj.obstacles.getTravelSegments();
+            pGoal = obj.path.evaluate(obj.path.totalLength);
+            if ~isempty(obj.planner)
+                pGoal = obj.planner.end_pose(1:2);
+            end
             phi = linspace(0.0, 2.0 * pi, 65);
             unitX = cos(phi);
             unitY = sin(phi);
@@ -647,7 +777,7 @@ classdef Simulator < handle
             grid(ax, 'on');
             axis(ax, 'equal');
 
-            % Static background: repetitive travel corridors, spline and goal.
+            % Static background: repetitive travel corridors and goal.
             firstTravel = true;
             for i = 1:M
                 if segments.isMoving(i)
@@ -666,20 +796,15 @@ classdef Simulator < handle
                 end
             end
 
-            splineHandle = plot(ax, samples.points(1, :), samples.points(2, :), ...
-                'k--', 'LineWidth', 1.4, 'DisplayName', 'Spline path');
-            wpHandle = plot(ax, wps(:, 1), wps(:, 2), 'ko', 'MarkerSize', 6, ...
-                'MarkerFaceColor', [0.95, 0.80, 0.20], 'DisplayName', 'Waypoints');
+            [routeHandle, routeMarkers] = obj.plotReferenceRoute(ax, true);
 
-            pGoal = obj.path.evaluate(obj.path.totalLength);
-            rGoal = obj.guidance.r_goal;
-            goalHandle = plot(ax, pGoal(1) + rGoal * unitX, ...
-                pGoal(2) + rGoal * unitY, ':', 'Color', [0.10, 0.60, 0.25], ...
-                'LineWidth', 1.3, 'DisplayName', 'Goal zone');
-
-            % Fixed axis limits covering the spline and all obstacle envelopes.
-            allX = [samples.points(1, :), wps(:, 1).'];
-            allY = [samples.points(2, :), wps(:, 2).'];
+            % Fixed limits cover future replans as well as obstacle envelopes.
+            allX = samples.points(1, :);
+            allY = samples.points(2, :);
+            if ~isempty(obj.planner)
+                allX = [allX, obj.planner.grid_bounds(1:2).'];
+                allY = [allY, obj.planner.grid_bounds(3:4).'];
+            end
             for i = 1:M
                 if segments.isMoving(i)
                     allX = [allX, segments.startPoints(1, i), segments.endPoints(1, i)];
@@ -689,8 +814,7 @@ classdef Simulator < handle
                     allY = [allY, snap.centers(2, i)];
                 end
             end
-            pad = max(radii) + obj.obstacles.robotRadius + ...
-                obj.obstacles.safetyMargin + obj.obstacles.influenceDist + 0.5;
+            pad = max([0, radii]) + rRobot + safetyMargin + influenceDist + 0.5;
             xLimits = [min(allX) - pad, max(allX) + pad];
             yLimits = [min(allY) - pad, max(allY) + pad];
 
@@ -703,7 +827,7 @@ classdef Simulator < handle
                 slate = [0.30, 0.36, 0.42];
                 beaconHandle = plot(ax, beaconPositions(:, 1), beaconPositions(:, 2), ...
                     '^', 'LineStyle', 'none', 'MarkerSize', 5, ...
-                    'MarkerFaceColor', slate, 'MarkerEdgeColor', slate);
+                    'MarkerFaceColor', slate, 'MarkerEdgeColor', slate, 'DisplayName', 'Beacons');
                 labelOffset = 0.18; % [m]
                 for i = 1:size(beaconPositions, 1)
                     text(ax, beaconPositions(i, 1) + labelOffset, ...
@@ -718,7 +842,7 @@ classdef Simulator < handle
                     max(yLimits(2), max(beaconPositions(:, 2)) + beaconPad)];
                 mlFixHandle = scatter(ax, NaN, NaN, 24, slate, 'filled', ...
                     'MarkerEdgeColor', slate, 'MarkerFaceAlpha', 0.35, ...
-                    'MarkerEdgeAlpha', 0.5);
+                    'MarkerEdgeAlpha', 0.5, 'DisplayName', 'Multilat. fix');
             end
             xlim(ax, xLimits);
             ylim(ax, yLimits);
@@ -765,7 +889,6 @@ classdef Simulator < handle
             end
 
             % Robot true body, EKF/feedback estimate, and look-ahead target.
-            rRobot = obj.obstacles.robotRadius;
             robotBodyHandle = patch('Parent', ax, ...
                 'XData', pGoal(1) + rRobot * unitX, ...
                 'YData', pGoal(2) + rRobot * unitY, ...
@@ -807,21 +930,15 @@ classdef Simulator < handle
                 'BackgroundColor', [1.0, 1.0, 1.0], ...
                 'EdgeColor', [0.35, 0.35, 0.35], 'Margin', 4);
 
-            legendHandles = [splineHandle, wpHandle, goalHandle, bodyHandles(1), ...
-                inflatedHandles(1), robotBodyHandle, xHatHandle, ...
+            legendHandles = [routeHandle, routeMarkers, robotBodyHandle, xHatHandle, ...
                 lookaheadHandle, qLos, qRep, qTan, qBlend];
-            legendLabels = {'Spline path', 'Waypoints', 'Goal zone', 'Obstacle r_i', ...
-                'Inflated R_{eff}', 'Robot x_{true}', 'Estimate x_{hat}', ...
-                'Look-ahead p_{la}', 'u_{los}', 'f_{rep,total}', ...
-                'f_{tan,total}', 'u_{blend}'};
-            legendLocation = 'northeast';
+            if M > 0
+                legendHandles = [legendHandles, bodyHandles(1), inflatedHandles(1)];
+            end
             if ~isempty(beaconHandle)
                 legendHandles = [legendHandles, beaconHandle, mlFixHandle];
-                legendLabels = [legendLabels, {'Beacons', 'Multilat. fix'}];
-                legendLocation = 'northeastoutside';
             end
-            legend(ax, legendHandles, legendLabels, ...
-                'Location', legendLocation, 'FontSize', 7);
+            legend(ax, legendHandles, 'Location', 'northeastoutside', 'FontSize', 7);
 
             xlabel(ax, 'X [m]');
             ylabel(ax, 'Y [m]');
@@ -834,6 +951,8 @@ classdef Simulator < handle
             anim.unitX = unitX;
             anim.unitY = unitY;
             anim.robotRadius = rRobot;
+            anim.safetyMargin = safetyMargin;
+            anim.influenceDist = influenceDist;
             anim.latestMlFix = [NaN; NaN];
             anim.trailRobot = trailRobot;
             anim.trailObstacles = trailObstacles;
@@ -845,6 +964,7 @@ classdef Simulator < handle
             anim.gifDelay = max(cfgAnim.pause_dt, 0.02);
             anim.arrowScale = max(1.0, 3.5 * rRobot);
             anim.handles = struct( ...
+                'route', routeHandle, ...
                 'robotTrail', robotTrailHandle, ...
                 'obstacleTrails', obstacleTrailHandles, ...
                 'influenceRings', influenceHandles, ...
@@ -881,8 +1001,12 @@ classdef Simulator < handle
             radii = anim.radii;
             M = numel(radii);
             rRobot = anim.robotRadius;
-            rEffAdd = rRobot + obj.obstacles.safetyMargin;
-            rInflAdd = rEffAdd + obj.obstacles.influenceDist;
+            rEffAdd = rRobot + anim.safetyMargin;
+            rInflAdd = rEffAdd + anim.influenceDist;
+            if ~isempty(obj.planner)
+                points = obj.path.waypoints;
+                set(anim.handles.route, 'XData', points(:, 1), 'YData', points(:, 2));
+            end
 
             activeFace = [0.98, 0.62, 0.18];
             activeEdge = [0.78, 0.25, 0.05];
@@ -1092,6 +1216,37 @@ classdef Simulator < handle
             end
         end
 
+        function [route, markers] = plotReferenceRoute(obj, ax, showGoalZone)
+            samples = obj.path.getSampledPath();
+            if isempty(obj.planner)
+                route = plot(ax, samples.points(1, :), samples.points(2, :), 'k--', ...
+                    'LineWidth', 1.4, 'DisplayName', 'Spline path');
+                wps = obj.path.waypoints;
+                markers = plot(ax, wps(:, 1), wps(:, 2), 'ko', 'MarkerSize', 6, ...
+                    'MarkerFaceColor', [0.95, 0.80, 0.20], 'DisplayName', 'Waypoints');
+                pGoal = wps(end, :).';
+                rGoal = obj.guidance.r_goal;
+            else
+                route = plot(ax, samples.points(1, :), samples.points(2, :), 'k--', ...
+                    'LineWidth', 1.5, 'DisplayName', 'Active A* path');
+                start = obj.planner.start_pos;
+                goal = obj.planner.end_pose;
+                pGoal = goal(1:2);
+                rGoal = obj.planner.goal_pos_tol;
+                startMarker = plot(ax, start(1), start(2), 'go', ...
+                    'MarkerSize', 7, 'DisplayName', 'Planned start');
+                endArrow = quiver(ax, goal(1), goal(2), 0.9 * cos(goal(3)), 0.9 * sin(goal(3)), ...
+                    0, 'Color', [0.12, 0.50, 0.25], 'LineWidth', 2, 'DisplayName', 'End pose');
+                markers = [startMarker, endArrow];
+            end
+            if showGoalZone
+                phi = linspace(0, 2 * pi, 65);
+                zone = plot(ax, pGoal(1) + rGoal * cos(phi), pGoal(2) + rGoal * sin(phi), ...
+                    'r:', 'LineWidth', 1.3, 'DisplayName', 'Goal zone');
+                markers = [markers, zone];
+            end
+        end
+
         function plotTrajectoryAndVectors(obj)
             % 2D XY path following with heading (psi) & course (chi) arrows.
             Simulator.createFigure('2D XY Path Following & Orientation Vectors');
@@ -1105,17 +1260,7 @@ classdef Simulator < handle
             speed = hypot(s(4, :), s(5, :));
 
             if obj.useGuidance
-                samples = obj.path.getSampledPath();
-                wps = obj.path.waypoints;
-                plot(samples.points(1, :), samples.points(2, :), 'k--', ...
-                    'LineWidth', 1.4, 'DisplayName', 'Spline Path');
-                plot(wps(:, 1), wps(:, 2), 'ko', 'MarkerSize', 6, ...
-                    'MarkerFaceColor', [0.95, 0.80, 0.20], 'DisplayName', 'Waypoints');
-
-                phi = linspace(0.0, 2.0 * pi, 80);
-                rGoal = obj.guidance.r_goal;
-                plot(wps(end, 1) + rGoal * cos(phi), wps(end, 2) + rGoal * sin(phi), ...
-                    'r:', 'LineWidth', 1.3, 'DisplayName', 'Goal Zone');
+                obj.plotReferenceRoute(gca, true);
             end
 
             plot(x, y, 'b-', 'LineWidth', 1.8, 'DisplayName', 'Robot Trajectory');
@@ -1292,17 +1437,7 @@ classdef Simulator < handle
             hold on;
 
             if obj.useGuidance
-                samples = obj.path.getSampledPath();
-                wps = obj.path.waypoints;
-                plot(samples.points(1, :), samples.points(2, :), 'k--', ...
-                    'LineWidth', 1.4, 'DisplayName', 'Spline Path');
-                plot(wps(:, 1), wps(:, 2), 'ko', 'MarkerSize', 6, ...
-                    'MarkerFaceColor', [0.95, 0.80, 0.20], 'DisplayName', 'Waypoints');
-
-                phi = linspace(0.0, 2.0 * pi, 80);
-                rGoal = obj.guidance.r_goal;
-                plot(wps(end, 1) + rGoal * cos(phi), wps(end, 2) + rGoal * sin(phi), ...
-                    'r:', 'LineWidth', 1.3, 'DisplayName', 'Goal Zone');
+                obj.plotReferenceRoute(gca, true);
             end
 
             xTrue = obj.history.state(1, :);
@@ -1403,12 +1538,7 @@ classdef Simulator < handle
             hold on;
 
             if obj.useGuidance
-                samples = obj.path.getSampledPath();
-                wps = obj.path.waypoints;
-                plot(samples.points(1, :), samples.points(2, :), 'k--', ...
-                    'LineWidth', 1.4, 'DisplayName', 'Spline Path');
-                plot(wps(:, 1), wps(:, 2), 'ko', 'MarkerSize', 6, ...
-                    'MarkerFaceColor', [0.95, 0.80, 0.20], 'DisplayName', 'Waypoints');
+                obj.plotReferenceRoute(gca, false);
             end
 
             xTrue = obj.history.state(1, :);
@@ -1517,12 +1647,7 @@ classdef Simulator < handle
             hold on;
 
             if obj.useGuidance
-                samples = obj.path.getSampledPath();
-                wps = obj.path.waypoints;
-                plot(samples.points(1, :), samples.points(2, :), 'k--', ...
-                    'LineWidth', 1.4, 'DisplayName', 'Spline Path');
-                plot(wps(:, 1), wps(:, 2), 'ko', 'MarkerSize', 6, ...
-                    'MarkerFaceColor', [0.95, 0.80, 0.20], 'DisplayName', 'Waypoints');
+                obj.plotReferenceRoute(gca, false);
             end
 
             xTrue = obj.history.state(1, :);

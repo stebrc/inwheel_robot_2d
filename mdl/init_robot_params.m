@@ -51,6 +51,19 @@ function config = init_robot_params()
     config.control.enableAntiWindup = true;  % Enable anti-windup clamping
     config.control.debug = false;            % Per-step controller logging flag
 
+    % Snapshot-based A* planner and terminal pose.
+    config.planner.enabled = true;
+    config.planner.mode = 'online';
+    config.planner.start_pos = [0.0; 0.0];
+    config.planner.end_pose = [24.0; 4.0; 0.0];
+    config.planner.grid_bounds = [-4.0; 28.0; -4.0; 12.0];
+    config.planner.resolution = 0.40;
+    config.planner.replan_period = 0.50;
+    config.planner.smooth_path = true;
+    config.planner.goal_pos_tol = 0.35;
+    config.planner.goal_yaw_tol = deg2rad(5);
+    config.planner.inflate_margin = 0.60;
+
     % Path Generation Parameters (Smooth C^2 Arc-Length Cubic Spline)
     % Nx2 waypoint matrix [x_w, y_w] [m] defining an S-curve maneuver.
     config.path.waypoints = [
@@ -133,7 +146,7 @@ function config = init_robot_params()
     % Motion law lives strictly inside ObstacleField2D; GuidanceController sees
     % only the instantaneous snapshot of centers and radii (law-agnostic).
     config.obstacles.enabled = true;           % Enable obstacle avoidance
-    config.obstacles.method = 'vo';            % 'vo' velocity obstacles or 'apf' potential fields
+    config.obstacles.method = 'apf';           % Reactive safety between plans
     config.obstacles.vo_time_horizon = 5.0;    % Closest-approach prediction horizon [s]
     config.obstacles.vo_num_angles = 37;        % Heading samples across [-pi, pi]
     config.obstacles.vo_speed_scales = [0.0, 0.35, 0.65, 1.0]; % Fractions of cruise speed
