@@ -171,5 +171,5 @@ function config = init_robot_params()
 
     % Global Debug and Visualization Flags
     config.debug = true;               % High-level simulation progress logging
-    config.terminal.plot = true;       % Enable 14 post-run diagnostic figures + live Fig 15 animation
+    config.terminal.plot = true;       % Enable post-run diagnostics and live Fig 15 animation
 end

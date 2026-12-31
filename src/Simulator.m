@@ -1062,29 +1062,38 @@ classdef Simulator < handle
         end
 
         function plotDiagnosticFigures(obj)
-            % plotDiagnosticFigures Generates 14 dedicated standalone figures.
+            % Keep spatial views full-size and group time series by subsystem.
+            hasBeaconFixes = obj.beaconUpdatesEnabled() && ...
+                any(~isnan(obj.history.mlPosition(1, :)));
+            hasObstacleHistory = obj.hasObstacles && size(obj.history.obstacleCenters, 2) > 0;
+
             obj.plotFigure1TrajectoryAndVectors();
-            obj.plotFigure2AngleTracking();
+            tracking = Simulator.createTimeSeriesLayout('Tracking & Clearance', ...
+                1 + 2 * obj.useGuidance + hasObstacleHistory);
+            obj.plotAngleTracking(tracking);
             if obj.useGuidance
-                obj.plotFigure3SideslipAndCurvature();
-                obj.plotFigure4TrackingErrors();
+                obj.plotSideslipAndCurvature(tracking);
+                obj.plotTrackingErrors(tracking);
             end
-            obj.plotFigure5BodyVelocities();
-            obj.plotFigure6WheelThrusts();
-            obj.plotFigure7KineticEnergy();
+            if hasObstacleHistory
+                obj.plotMinimumClearance(tracking);
+                obj.plotFigure13ObstacleAvoidance();
+            end
+
+            dynamics = Simulator.createTimeSeriesLayout('Robot Dynamics', 3);
+            obj.plotBodyVelocities(dynamics);
+            obj.plotWheelThrusts(dynamics);
+            obj.plotKineticEnergy(dynamics);
+
             if obj.hasEKF
                 obj.plotFigure8TrajectoryDegradation();
-                obj.plotFigure9EstimationErrors();
-                obj.plotFigure10HeadingAndIMU();
-            end
-            if obj.beaconUpdatesEnabled() && ...
-                    any(~isnan(obj.history.mlPosition(1, :)))
-                obj.plotFigure11BeaconGeometryAndFixes();
-                obj.plotFigure12MultilaterationErrorVsEKF();
-            end
-            if obj.hasObstacles && size(obj.history.obstacleCenters, 2) > 0
-                obj.plotFigure13ObstacleAvoidance();
-                obj.plotFigure14MinimumClearance();
+                estimation = Simulator.createTimeSeriesLayout('State Estimation', 2 + hasBeaconFixes);
+                obj.plotEstimationErrors(estimation);
+                obj.plotHeadingAndIMU(estimation);
+                if hasBeaconFixes
+                    obj.plotMultilaterationErrorVsEKF(estimation);
+                    obj.plotFigure11BeaconGeometryAndFixes();
+                end
             end
         end
 
@@ -1144,10 +1153,10 @@ classdef Simulator < handle
             legend('Location', 'best');
         end
 
-        function plotFigure2AngleTracking(obj)
-            % Figure 2: Path tangent, LOS command, heading, and course vs. time.
-            Simulator.createFigure('Fig 2: Angle Tracking', 2);
-            hold on;
+        function plotAngleTracking(obj, layout)
+            % Path tangent, LOS command, heading, and course vs. time.
+            ax = nexttile(layout);
+            hold(ax, 'on');
 
             t = obj.history.t;
             psiU = unwrap(ThrustThetaController.wrapAngleToPi(obj.history.state(3, :).'));
@@ -1156,136 +1165,130 @@ classdef Simulator < handle
 
             if obj.useGuidance
                 thetaPU = Simulator.unwrapAligned(obj.history.pathTangentAngle, psiU(1));
-                plot(t, rad2deg(thetaPU), 'k:', 'LineWidth', 1.6, 'DisplayName', '\theta_p (path tangent)');
+                plot(ax, t, rad2deg(thetaPU), 'k:', 'LineWidth', 1.6, 'DisplayName', '\theta_p (path tangent)');
             end
-            plot(t, rad2deg(thetaCmdU), 'r--', 'LineWidth', 1.5, 'DisplayName', '\theta_{cmd} (LOS)');
-            plot(t, rad2deg(psiU), 'b-', 'LineWidth', 1.7, 'DisplayName', '\psi (heading)');
-            plot(t, rad2deg(chiU), '-', 'Color', [0.00, 0.68, 0.85], ...
+            plot(ax, t, rad2deg(thetaCmdU), 'r--', 'LineWidth', 1.5, 'DisplayName', '\theta_{cmd} (LOS)');
+            plot(ax, t, rad2deg(psiU), 'b-', 'LineWidth', 1.7, 'DisplayName', '\psi (heading)');
+            plot(ax, t, rad2deg(chiU), '-', 'Color', [0.00, 0.68, 0.85], ...
                 'LineWidth', 1.4, 'DisplayName', '\chi (course)');
 
-            grid on;
-            xlabel('Time [s]');
-            ylabel('Angle [deg]');
-            title('Angle Tracking: Path Tangent, LOS Command, Heading & Course');
-            legend('Location', 'best');
+            grid(ax, 'on');
+            ylabel(ax, 'Angle [deg]');
+            title(ax, 'Angle Tracking');
+            legend(ax, 'Location', 'best');
         end
 
-        function plotFigure3SideslipAndCurvature(obj)
-            % Figure 3: Sideslip angle beta(t) vs. signed path curvature kappa(t).
-            Simulator.createFigure('Fig 3: Sideslip Angle & Curvature Coupling', 3);
+        function plotSideslipAndCurvature(obj, layout)
+            % Sideslip angle beta(t) vs. signed path curvature kappa(t).
+            ax = nexttile(layout);
 
             t = obj.history.t;
             betaDeg = rad2deg(obj.history.sideslipAngle);
             kappa = obj.history.curvature;
 
-            yyaxis left;
-            plot(t, betaDeg, 'b-', 'LineWidth', 1.7, 'DisplayName', '\beta (sideslip)');
-            yline(0.0, 'b:', 'LineWidth', 0.9, 'HandleVisibility', 'off');
-            ylabel('Sideslip Angle \beta [deg]');
+            yyaxis(ax, 'left');
+            plot(ax, t, betaDeg, 'b-', 'LineWidth', 1.7, 'DisplayName', '\beta (sideslip)');
+            yline(ax, 0.0, 'b:', 'LineWidth', 0.9, 'HandleVisibility', 'off');
+            ylabel(ax, 'Sideslip Angle \beta [deg]');
 
-            yyaxis right;
-            plot(t, kappa, 'Color', [0.85, 0.33, 0.10], 'LineStyle', '-', ...
+            yyaxis(ax, 'right');
+            plot(ax, t, kappa, 'Color', [0.85, 0.33, 0.10], 'LineStyle', '-', ...
                 'LineWidth', 1.6, 'DisplayName', '\kappa (curvature)');
-            yline(0.0, '--', 'Color', [0.85, 0.33, 0.10], 'LineWidth', 0.9, 'HandleVisibility', 'off');
-            ylabel('Signed Curvature \kappa [1/m]');
+            yline(ax, 0.0, '--', 'Color', [0.85, 0.33, 0.10], 'LineWidth', 0.9, 'HandleVisibility', 'off');
+            ylabel(ax, 'Signed Curvature \kappa [1/m]');
 
-            grid on;
-            xlabel('Time [s]');
-            title(sprintf('Sideslip Angle & Path Curvature Coupling (max|\\beta|=%.2f deg, max|\\kappa|=%.2f 1/m)', ...
+            grid(ax, 'on');
+            title(ax, sprintf('Sideslip Angle & Path Curvature Coupling (max|\\beta|=%.2f deg, max|\\kappa|=%.2f 1/m)', ...
                 max(abs(betaDeg)), max(abs(kappa))));
-            legend('Location', 'best');
+            legend(ax, 'Location', 'best');
         end
 
-        function plotFigure4TrackingErrors(obj)
-            % Figure 4: Cross-track error e_y(t) and heading error e_psi(t).
-            Simulator.createFigure('Fig 4: Cross-Track & Heading Errors', 4);
+        function plotTrackingErrors(obj, layout)
+            % Cross-track error e_y(t) and heading error e_psi(t).
+            ax = nexttile(layout);
 
             t = obj.history.t;
             ey = obj.history.crossTrackError;
             ePsiDeg = rad2deg(ThrustThetaController.wrapAngleToPi(obj.history.headingError));
 
-            yyaxis left;
-            plot(t, ey, 'b-', 'LineWidth', 1.7, 'DisplayName', 'e_y (cross-track)');
-            yline(0.0, 'k--', 'LineWidth', 1.0, 'HandleVisibility', 'off');
-            ylabel('Cross-Track Error e_y [m]');
+            yyaxis(ax, 'left');
+            plot(ax, t, ey, 'b-', 'LineWidth', 1.7, 'DisplayName', 'e_y (cross-track)');
+            yline(ax, 0.0, 'k--', 'LineWidth', 1.0, 'HandleVisibility', 'off');
+            ylabel(ax, 'Cross-Track Error e_y [m]');
 
-            yyaxis right;
-            plot(t, ePsiDeg, 'r-', 'LineWidth', 1.4, 'DisplayName', 'e_\psi (heading)');
-            ylabel('Heading Error e_\psi [deg]');
+            yyaxis(ax, 'right');
+            plot(ax, t, ePsiDeg, 'r-', 'LineWidth', 1.4, 'DisplayName', 'e_\psi (heading)');
+            ylabel(ax, 'Heading Error e_\psi [deg]');
 
-            grid on;
-            xlabel('Time [s]');
-            title(sprintf('Cross-Track & Heading Errors (max|e_y|=%.2f m, rms(e_y)=%.2f m)', ...
+            grid(ax, 'on');
+            title(ax, sprintf('Cross-Track & Heading Errors (max|e_y|=%.2f m, rms(e_y)=%.2f m)', ...
                 max(abs(ey)), sqrt(mean(ey.^2))));
-            legend('Location', 'best');
+            legend(ax, 'Location', 'best');
         end
 
-        function plotFigure5BodyVelocities(obj)
-            % Figure 5: Body-frame surge (u), sway (v), and yaw rate (r).
-            Simulator.createFigure('Fig 5: Body-Frame Velocities', 5);
+        function plotBodyVelocities(obj, layout)
+            % Body-frame surge (u), sway (v), and yaw rate (r).
+            ax = nexttile(layout);
 
             t = obj.history.t;
             s = obj.history.state;
 
-            yyaxis left;
-            plot(t, s(4, :), 'b-', 'LineWidth', 1.7, 'DisplayName', 'u (surge)');
-            hold on;
-            plot(t, s(5, :), 'Color', [0.00, 0.68, 0.85], 'LineStyle', '--', ...
+            yyaxis(ax, 'left');
+            plot(ax, t, s(4, :), 'b-', 'LineWidth', 1.7, 'DisplayName', 'u (surge)');
+            hold(ax, 'on');
+            plot(ax, t, s(5, :), 'Color', [0.00, 0.68, 0.85], 'LineStyle', '--', ...
                 'LineWidth', 1.5, 'DisplayName', 'v (sway)');
-            ylabel('Linear Velocity [m/s]');
+            ylabel(ax, 'Linear Velocity [m/s]');
 
-            yyaxis right;
-            plot(t, s(6, :), 'm-', 'LineWidth', 1.5, 'DisplayName', 'r (yaw rate)');
-            ylabel('Angular Rate [rad/s]');
+            yyaxis(ax, 'right');
+            plot(ax, t, s(6, :), 'm-', 'LineWidth', 1.5, 'DisplayName', 'r (yaw rate)');
+            ylabel(ax, 'Angular Rate [rad/s]');
 
-            grid on;
-            xlabel('Time [s]');
-            title('Body-Frame Velocities (u, v, r)');
-            legend('Location', 'best');
+            grid(ax, 'on');
+            title(ax, 'Body-Frame Velocities (u, v, r)');
+            legend(ax, 'Location', 'best');
         end
 
-        function plotFigure6WheelThrusts(obj)
-            % Figure 6: Individual wheel thrusts F_L, F_R vs. limits & T_cmd.
-            Simulator.createFigure('Fig 6: Wheel Thrusts & Saturation Limits', 6);
-            hold on;
+        function plotWheelThrusts(obj, layout)
+            % Individual wheel thrusts F_L, F_R vs. limits & T_cmd.
+            ax = nexttile(layout);
+            hold(ax, 'on');
 
             t = obj.history.t;
             F = obj.history.wheelThrusts;
 
-            plot(t, F(1, :), 'b-', 'LineWidth', 1.6, 'DisplayName', 'F_L (left wheel)');
-            plot(t, F(2, :), 'Color', [0.85, 0.33, 0.10], 'LineStyle', '-', ...
+            plot(ax, t, F(1, :), 'b-', 'LineWidth', 1.6, 'DisplayName', 'F_L (left wheel)');
+            plot(ax, t, F(2, :), 'Color', [0.85, 0.33, 0.10], 'LineStyle', '-', ...
                 'LineWidth', 1.6, 'DisplayName', 'F_R (right wheel)');
-            plot(t, obj.history.T_cmd, 'k:', 'LineWidth', 1.5, 'DisplayName', 'T_{cmd} (total desired)');
-            yline(obj.allocator.F_max, 'k--', 'F_{max}', 'LineWidth', 1.1, ...
+            plot(ax, t, obj.history.T_cmd, 'k:', 'LineWidth', 1.5, 'DisplayName', 'T_{cmd} (total desired)');
+            yline(ax, obj.allocator.F_max, 'k--', 'F_{max}', 'LineWidth', 1.1, ...
                 'LabelHorizontalAlignment', 'left', 'DisplayName', 'Saturation limits');
-            yline(obj.allocator.F_min, 'k--', 'F_{min}', 'LineWidth', 1.1, ...
+            yline(ax, obj.allocator.F_min, 'k--', 'F_{min}', 'LineWidth', 1.1, ...
                 'LabelHorizontalAlignment', 'left', 'HandleVisibility', 'off');
 
-            grid on;
-            xlabel('Time [s]');
-            ylabel('Thrust [N]');
-            title('Individual Wheel Thrusts vs. Saturation Limits');
-            legend('Location', 'best');
+            grid(ax, 'on');
+            ylabel(ax, 'Thrust [N]');
+            title(ax, 'Individual Wheel Thrusts vs. Saturation Limits');
+            legend(ax, 'Location', 'best');
         end
 
-        function plotFigure7KineticEnergy(obj)
-            % Figure 7: Translational, rotational, and total kinetic energy.
-            Simulator.createFigure('Fig 7: Kinetic Energy Breakdown', 7);
-            hold on;
+        function plotKineticEnergy(obj, layout)
+            % Translational, rotational, and total kinetic energy.
+            ax = nexttile(layout);
+            hold(ax, 'on');
 
             t = obj.history.t;
-            plot(t, obj.history.kineticEnergyTotal, 'k-', 'LineWidth', 1.8, ...
+            plot(ax, t, obj.history.kineticEnergyTotal, 'k-', 'LineWidth', 1.8, ...
                 'DisplayName', 'Total K');
-            plot(t, obj.history.kineticEnergyTrans, 'b--', 'LineWidth', 1.5, ...
+            plot(ax, t, obj.history.kineticEnergyTrans, 'b--', 'LineWidth', 1.5, ...
                 'DisplayName', 'Translational K_{trans}');
-            plot(t, obj.history.kineticEnergyRot, 'r:', 'LineWidth', 1.7, ...
+            plot(ax, t, obj.history.kineticEnergyRot, 'r:', 'LineWidth', 1.7, ...
                 'DisplayName', 'Rotational K_{rot}');
 
-            grid on;
-            xlabel('Time [s]');
-            ylabel('Kinetic Energy [J]');
-            title('Robot Kinetic Energy Breakdown');
-            legend('Location', 'best');
+            grid(ax, 'on');
+            ylabel(ax, 'Kinetic Energy [J]');
+            title(ax, 'Robot Kinetic Energy Breakdown');
+            legend(ax, 'Location', 'best');
         end
 
         function plotFigure8TrajectoryDegradation(obj)
@@ -1331,10 +1334,10 @@ classdef Simulator < handle
             legend('Location', 'best');
         end
 
-        function plotFigure9EstimationErrors(obj)
-            % Figure 9: Position estimation errors with +/-3-sigma bounds.
-            Simulator.createFigure('Fig 9: Estimation Errors & 3-Sigma Covariance Bounds', 9);
-            hold on;
+        function plotEstimationErrors(obj, layout)
+            % Position estimation errors with +/-3-sigma bounds.
+            ax = nexttile(layout);
+            hold(ax, 'on');
 
             t = obj.history.t;
             e = obj.history.estimationError;
@@ -1347,58 +1350,56 @@ classdef Simulator < handle
             sigY = 3.0 * sqrt(Pdiag(2, :).');
             sigDrift = 3.0 * sqrt(Pdiag(1, :).' + Pdiag(2, :).');
 
-            plot(t, ex, 'b-', 'LineWidth', 1.5, 'DisplayName', 'e_x = x - x_{hat}');
-            plot(t, ey, '-', 'Color', [0.00, 0.68, 0.85], ...
+            plot(ax, t, ex, 'b-', 'LineWidth', 1.5, 'DisplayName', 'e_x = x - x_{hat}');
+            plot(ax, t, ey, '-', 'Color', [0.00, 0.68, 0.85], ...
                 'LineWidth', 1.4, 'DisplayName', 'e_y = y - y_{hat}');
-            plot(t, drift, 'k-', 'LineWidth', 1.9, ...
+            plot(ax, t, drift, 'k-', 'LineWidth', 1.9, ...
                 'DisplayName', '||p - p_{hat}||');
-            plot(t, +sigX, 'r--', 'LineWidth', 1.1, ...
+            plot(ax, t, +sigX, 'r--', 'LineWidth', 1.1, ...
                 'DisplayName', '+/-3\sigma_x bound');
-            plot(t, -sigX, 'r--', 'LineWidth', 1.1, 'HandleVisibility', 'off');
-            plot(t, +sigY, ':', 'Color', [0.75, 0.00, 0.75], ...
+            plot(ax, t, -sigX, 'r--', 'LineWidth', 1.1, 'HandleVisibility', 'off');
+            plot(ax, t, +sigY, ':', 'Color', [0.75, 0.00, 0.75], ...
                 'LineWidth', 1.2, 'DisplayName', '+/-3\sigma_y bound');
-            plot(t, -sigY, ':', 'Color', [0.75, 0.00, 0.75], ...
+            plot(ax, t, -sigY, ':', 'Color', [0.75, 0.00, 0.75], ...
                 'LineWidth', 1.2, 'HandleVisibility', 'off');
-            plot(t, sigDrift, '-.', 'Color', [0.45, 0.45, 0.45], ...
+            plot(ax, t, sigDrift, '-.', 'Color', [0.45, 0.45, 0.45], ...
                 'LineWidth', 1.0, 'DisplayName', '3\sigma drift bound');
 
-            grid on;
-            xlabel('Time [s]');
-            ylabel('Position Error / Bound [m]');
-            title('Estimation Errors & 3-Sigma Covariance Bounds');
-            legend('Location', 'best');
+            grid(ax, 'on');
+            ylabel(ax, 'Position Error / Bound [m]');
+            title(ax, 'Estimation Errors & 3-Sigma Covariance Bounds');
+            legend(ax, 'Location', 'best');
         end
 
-        function plotFigure10HeadingAndIMU(obj)
-            % Figure 10: True vs. estimated heading and raw IMU signals.
-            Simulator.createFigure('Fig 10: Heading Estimation & IMU Measurements', 10);
+        function plotHeadingAndIMU(obj, layout)
+            % True vs. estimated heading and raw IMU signals.
+            ax = nexttile(layout);
 
             t = obj.history.t;
             psiTrueU = Simulator.unwrapAligned(obj.history.state(3, :).', 0.0);
             psiHatU = Simulator.unwrapAligned(obj.history.x_hat(3, :).', psiTrueU(1));
 
-            yyaxis left;
-            plot(t, rad2deg(psiTrueU), 'b-', 'LineWidth', 1.8, ...
+            yyaxis(ax, 'left');
+            plot(ax, t, rad2deg(psiTrueU), 'b-', 'LineWidth', 1.8, ...
                 'DisplayName', '\psi_{true} [deg]');
-            hold on;
-            plot(t, rad2deg(psiHatU), 'r--', 'LineWidth', 1.6, ...
+            hold(ax, 'on');
+            plot(ax, t, rad2deg(psiHatU), 'r--', 'LineWidth', 1.6, ...
                 'DisplayName', '\psi_{hat} [deg]');
-            ylabel('Heading \psi [deg]');
+            ylabel(ax, 'Heading \psi [deg]');
 
-            yyaxis right;
-            plot(t, obj.history.imuOmegaZ, '-', 'Color', [0.85, 0.33, 0.10], ...
+            yyaxis(ax, 'right');
+            plot(ax, t, obj.history.imuOmegaZ, '-', 'Color', [0.85, 0.33, 0.10], ...
                 'LineWidth', 1.1, 'DisplayName', 'Gyro \omega_z [rad/s]');
-            hold on;
-            plot(t, obj.history.imuAccel(1, :), '-', 'Color', [0.00, 0.68, 0.85], ...
+            hold(ax, 'on');
+            plot(ax, t, obj.history.imuAccel(1, :), '-', 'Color', [0.00, 0.68, 0.85], ...
                 'LineWidth', 1.0, 'DisplayName', 'Accel a_x [m/s^2]');
-            plot(t, obj.history.imuAccel(2, :), ':', 'Color', [0.49, 0.18, 0.56], ...
+            plot(ax, t, obj.history.imuAccel(2, :), ':', 'Color', [0.49, 0.18, 0.56], ...
                 'LineWidth', 1.2, 'DisplayName', 'Accel a_y [m/s^2]');
-            ylabel('Raw IMU Signals [rad/s] or [m/s^2]');
+            ylabel(ax, 'Raw IMU Signals [rad/s] or [m/s^2]');
 
-            grid on;
-            xlabel('Time [s]');
-            title('Heading Estimation & Raw IMU Measurements');
-            legend('Location', 'best');
+            grid(ax, 'on');
+            title(ax, 'Heading Estimation & Raw IMU Measurements');
+            legend(ax, 'Location', 'best');
         end
 
         function plotFigure11BeaconGeometryAndFixes(obj)
@@ -1479,15 +1480,15 @@ classdef Simulator < handle
             legend('Location', 'best');
         end
 
-        function plotFigure12MultilaterationErrorVsEKF(obj)
-            % Figure 12: Actual ML fix error, propagated bound, and EKF position error.
-            Simulator.createFigure('Fig 12: Multilateration Error vs. EKF Position Uncertainty', 12);
-            hold on;
+        function plotMultilaterationErrorVsEKF(obj, layout)
+            % Actual ML fix error, propagated bound, and EKF position error.
+            ax = nexttile(layout);
+            hold(ax, 'on');
 
             t = obj.history.t;
             e = obj.history.estimationError;
             ekfPosErr = hypot(e(1, :).', e(2, :).');
-            plot(t, ekfPosErr, 'b-', 'LineWidth', 1.7, ...
+            plot(ax, t, ekfPosErr, 'b-', 'LineWidth', 1.7, ...
                 'DisplayName', 'EKF position error ||p_{hat} - p_{true}||');
 
             validIdx = find(~isnan(obj.history.mlPosition(1, :)));
@@ -1500,19 +1501,18 @@ classdef Simulator < handle
                 traceR = max(traceR, 0.0);
                 sigBound = sqrt(traceR);
 
-                plot(tFix, errMl, 'mo-', 'MarkerSize', 4, 'LineWidth', 1.0, ...
+                plot(ax, tFix, errMl, 'mo-', 'MarkerSize', 4, 'LineWidth', 1.0, ...
                     'DisplayName', 'Actual ML error ||p_{ml} - p_{true}||');
-                plot(tFix, sigBound, 'm--', 'LineWidth', 1.4, ...
+                plot(ax, tFix, sigBound, 'm--', 'LineWidth', 1.4, ...
                     'DisplayName', 'Propagated 1\sigma bound sqrt(trace(R_{pos}))');
-                plot(tFix, 2.0 * sigBound, 'm:', 'LineWidth', 1.4, ...
+                plot(ax, tFix, 2.0 * sigBound, 'm:', 'LineWidth', 1.4, ...
                     'DisplayName', 'Propagated 2\sigma bound');
             end
 
-            grid on;
-            xlabel('Time [s]');
-            ylabel('Position Error / Bound [m]');
-            title('Multilateration Error vs. Propagated Covariance Bound & EKF Position Error');
-            legend('Location', 'best');
+            grid(ax, 'on');
+            ylabel(ax, 'Position Error / Bound [m]');
+            title(ax, 'Multilateration Error, Covariance Bounds & EKF Error');
+            legend(ax, 'Location', 'best');
         end
 
         function plotFigure13ObstacleAvoidance(obj)
@@ -1636,26 +1636,25 @@ classdef Simulator < handle
             legend('Location', 'best');
         end
 
-        function plotFigure14MinimumClearance(obj)
-            % Figure 14: Minimum true obstacle clearance vs. time [m].
-            Simulator.createFigure('Fig 14: Minimum Obstacle Clearance vs. Time', 14);
-            hold on;
+        function plotMinimumClearance(obj, layout)
+            % Minimum true obstacle clearance vs. time [m].
+            ax = nexttile(layout);
+            hold(ax, 'on');
 
             t = obj.history.t;
             clearance = obj.history.minClearance;
-            plot(t, clearance, 'b-', 'LineWidth', 1.8, ...
+            plot(ax, t, clearance, 'b-', 'LineWidth', 1.8, ...
                 'DisplayName', 'min_i (||p_{true} - c_i|| - r_i - r_{robot})');
-            yline(0.0, 'r--', 'Zero clearance', 'LineWidth', 1.2, ...
+            yline(ax, 0.0, 'r--', 'Zero clearance', 'LineWidth', 1.2, ...
                 'DisplayName', 'Zero clearance');
-            yline(obj.obstacles.safetyMargin, 'k:', 'Safety margin', ...
+            yline(ax, obj.obstacles.safetyMargin, 'k:', 'Safety margin', ...
                 'LineWidth', 1.2, 'DisplayName', 'Safety margin');
 
-            grid on;
-            xlabel('Time [s]');
-            ylabel('Minimum Clearance [m]');
-            title(sprintf('Minimum Obstacle Clearance vs. Time (min=%.2f m, collisions=%d)', ...
+            grid(ax, 'on');
+            ylabel(ax, 'Minimum Clearance [m]');
+            title(ax, sprintf('Minimum Obstacle Clearance vs. Time (min=%.2f m, collisions=%d)', ...
                 min(clearance), nnz(obj.history.collision)));
-            legend('Location', 'best');
+            legend(ax, 'Location', 'best');
         end
     end
 
@@ -1745,6 +1744,15 @@ classdef Simulator < handle
             % fadingTrailColors Returns n RGB rows fading from light to baseColor.
             alpha = linspace(0.08, 0.95, n).';
             rgb = 1.0 - alpha .* (1.0 - baseColor(:).');
+        end
+
+        function layout = createTimeSeriesLayout(figTitle, panelCount)
+            height = min(0.90, 0.22 + 0.18 * panelCount);
+            fig = figure('Name', figTitle, 'NumberTitle', 'off', 'Color', 'w', ...
+                'Units', 'normalized', 'OuterPosition', [0.08, 0.96 - height, 0.76, height]);
+            layout = tiledlayout(fig, panelCount, 1, ...
+                'TileSpacing', 'compact', 'Padding', 'compact');
+            xlabel(layout, 'Time [s]');
         end
 
         function fig = createFigure(figTitle, figIdx)
