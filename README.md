@@ -316,7 +316,7 @@ d_{\mathrm{CPA},i} &= \|\mathbf{r}_i - t_{\mathrm{CPA},i}\mathbf{v}_i\|_2.
 \end{aligned}
 $$
 
-With zero relative velocity, use $t_{\mathrm{CPA},i}=0$. A candidate from outside the inflated disk is blocked when $d_{\mathrm{CPA},i}\le R_{\mathrm{eff},i}$. At or inside the boundary, the candidate must increase radial separation. From the exact center any nonzero relative motion increases separation.
+With zero relative velocity, use $t_{\mathrm{CPA},i}=0$. VO checks a planning disk with radius $R_{\mathrm{plan},i} = R_{\mathrm{eff},i} + b_{\mathrm{plan}}$, where $b_{\mathrm{plan}}$ is the planner buffer. A candidate from outside this disk is blocked when $d_{\mathrm{CPA},i}\le R_{\mathrm{plan},i}$. At or inside the planning boundary, the candidate must increase radial separation. From the exact center any nonzero relative motion increases separation. VO also checks the candidate heading at the current forward speed when yielding. A second check projects the present robot and obstacle velocities for up to 0.5 s before testing the candidate over the rest of the horizon to allow for steering lag.
 
 For collision-free candidates, VO chooses the velocity that minimizes
 
@@ -328,7 +328,7 @@ $$
 
 While the nominal velocity is blocked, the consistency term is $0.25v_{\mathrm{cruise}}^2\|\mathbf{u}_{\mathrm{cand}}-\mathbf{u}_{\mathrm{prev}}\|_2^2$ for moving candidates. The chosen speed fraction $s^\star$ scales nominal thrust, with an additional $\max(0,\cos e_\psi)$ factor when avoidance is active. If every sampled candidate is blocked, VO cuts drive thrust and commands a turn away from the nominal threat when one is present.
 
-VO uses the live guidance animation fields for the outward direction of the strongest nominal threat (`f_rep_total`), the chosen directional deviation (`f_tan_total = u_blend - u_los`), and the signed inflated clearance (`d_clear`). Its `activeMask` includes obstacles that block the nominal prediction or are within the configured influence distance.
+VO uses the live guidance animation fields for the outward direction of the strongest nominal threat (`f_rep_total`), the chosen directional deviation (`f_tan_total = u_blend - u_los`), and the signed inflated clearance (`d_clear`). Its `activeMask` includes obstacles that block the nominal prediction or are within the configured influence distance. The clearance plot compares the true physical clearance against `safety_margin`. The planner buffer is used in the collision-cone checks.
 
 #### Artificial potential fields (`'apf'`)
 
@@ -614,11 +614,12 @@ The defaults are defined in [`mdl/init_robot_params.m`](mdl/init_robot_params.m)
 | --- | --- | --- | --- | --- |
 | `config.obstacles.enabled` | `(1,1) logical` | `true` | — | Enables static/factory-repetitive obstacle avoidance |
 | `config.obstacles.method` | char or scalar string | `'vo'` | — | Selects velocity obstacles or artificial potential fields (`'apf'`) |
-| `config.obstacles.vo_time_horizon` | positive scalar double | `3.5` | s | Closest-approach prediction horizon |
+| `config.obstacles.vo_time_horizon` | positive scalar double | `5.0` | s | Closest-approach prediction horizon |
 | `config.obstacles.vo_num_angles` | positive integer | `37` | — | Heading samples across the full circle with LOS always included |
 | `config.obstacles.vo_speed_scales` | double row vector in [0, 1] | `[0, 0.35, 0.65, 1]` | — | Candidate fractions of cruise speed |
 | `config.obstacles.vo_w_heading` | nonnegative scalar double | `1.0` | — | Squared nominal velocity deviation weight |
-| `config.obstacles.vo_w_speed` | nonnegative scalar double | `0.5` | — | Squared speed reduction weight |
+| `config.obstacles.vo_w_speed` | nonnegative scalar double | `0.15` | — | Squared speed reduction weight |
+| `config.obstacles.vo_planner_buffer` | nonnegative scalar double | `0.30` | m | Extra collision-cone radius used internally by VO |
 | `config.obstacles.vo_dt_fd` | positive scalar double, optional | omitted | s | Finite-difference time step when the caller omits `dt` |
 | `config.obstacles.robot_radius` | `(1,1) double` | `0.35` | m | Robot collision radius in obstacle clearance checks |
 | `config.obstacles.safety_margin` | `(1,1) double` | `0.60` | m | Additional safety margin outside actual obstacle boundary (absorbs EKF error and yaw lag) |

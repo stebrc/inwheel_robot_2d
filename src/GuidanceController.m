@@ -73,13 +73,14 @@ classdef GuidanceController < handle
     properties (SetAccess = private)
         method (1,1) string {mustBeMember(method, ["apf", "vo"])} = "apf"
         v_cruise (1,1) double {mustBeFinite, mustBePositive} = 4.0
-        vo_time_horizon (1,1) double {mustBeFinite, mustBePositive} = 3.5
+        vo_time_horizon (1,1) double {mustBeFinite, mustBePositive} = 5.0
         vo_num_angles (1,1) double {mustBeFinite, mustBeInteger, mustBePositive} = 37
         vo_speed_scales (1,:) double {mustBeFinite, mustBeNonempty, ...
             mustBeGreaterThanOrEqual(vo_speed_scales, 0), ...
             mustBeLessThanOrEqual(vo_speed_scales, 1)} = [0.0, 0.35, 0.65, 1.0]
         vo_w_heading (1,1) double {mustBeFinite, mustBeNonnegative} = 1.0
-        vo_w_speed (1,1) double {mustBeFinite, mustBeNonnegative} = 0.5
+        vo_w_speed (1,1) double {mustBeFinite, mustBeNonnegative} = 0.15
+        vo_planner_buffer (1,1) double {mustBeFinite, mustBeNonnegative} = 0.30
         vo_dt_fd (1,1) double {mustBeFinite, mustBeNonnegative} = 0.0 % Zero disables the fallback
     end
 
@@ -319,7 +320,7 @@ classdef GuidanceController < handle
             if M > 0 && obj.method == "vo"
                 rEff = obsRadii + obj.robot_radius + obj.safety_margin;
                 [thetaCmd, obstacleThrustScale, fRepTotal, activeMask, dClearVec] = ...
-                    obj.solveVelocityObstacles(state(1:3), thetaNom, uLos, ...
+                    obj.solveVelocityObstacles(state, thetaNom, uLos, ...
                     obsCenters, obsVelocities, rEff);
                 obstacleActive = any(activeMask);
                 if obstacleActive
@@ -515,13 +516,19 @@ classdef GuidanceController < handle
                 obj.vo_w_speed = GuidanceController.validateNonnegativeScalar( ...
                     config.vo_w_speed, 'vo_w_speed');
             end
+            if isfield(config, 'vo_planner_buffer')
+                obj.vo_planner_buffer = GuidanceController.validateNonnegativeScalar( ...
+                    config.vo_planner_buffer, 'vo_planner_buffer');
+            end
         end
 
         function [theta, thrustScale, escape, activeMask, clearance] = ...
-                solveVelocityObstacles(obj, pose, thetaNom, uLos, centers, velocities, radii)
+                solveVelocityObstacles(obj, state, thetaNom, uLos, centers, velocities, radii)
             cruise = obj.v_cruise;
-            relativePositions = centers - pose(1:2);
+            relativePositions = centers - state(1:2);
             clearance = vecnorm(relativePositions, 2, 1) - radii;
+            planningRadii = radii + obj.vo_planner_buffer;
+            planningClearance = clearance - obj.vo_planner_buffer;
 
             % Include LOS even with an even angular count or a singleton grid.
             offsets = 0;
@@ -534,8 +541,19 @@ classdef GuidanceController < handle
             headings = headings(:).';
             scales = scales(:).';
             directions = [cos(headings); sin(headings)];
-            candidates = cruise * (directions .* scales);
+            speeds = cruise * scales;
+            candidates = directions .* speeds;
             nominal = cruise * uLos;
+
+            % Check the same disk at the carried speed when yielding. Also
+            % account for the distance traveled while the chassis starts turning.
+            surge = state(4);
+            coasting = speeds < surge;
+            coastingVelocities = surge * directions(:, coasting);
+            responseTime = min(0.50, obj.vo_time_horizon);
+            forwardVelocity = surge * [cos(state(3)); sin(state(3))];
+            delayedPositions = relativePositions + responseTime * (velocities - forwardVelocity);
+            delayedClearance = vecnorm(delayedPositions, 2, 1) - planningRadii;
 
             safe = true(size(scales));
             nominalBlocked = false(size(radii));
@@ -544,10 +562,20 @@ classdef GuidanceController < handle
                 relativeVelocities = [nominal, candidates] - velocities(:, i);
                 [blocked, closestClearance] = GuidanceController.velocityCollisions( ...
                     relativePositions(:, i), relativeVelocities, ...
-                    radii(i), clearance(i), obj.vo_time_horizon);
+                    planningRadii(i), planningClearance(i), obj.vo_time_horizon);
                 nominalBlocked(i) = blocked(1);
                 nominalClearance(i) = closestClearance(1);
                 safe = safe & ~blocked(2:end);
+                if any(coasting)
+                    blockedCoasting = GuidanceController.velocityCollisions( ...
+                        relativePositions(:, i), coastingVelocities - velocities(:, i), ...
+                        planningRadii(i), planningClearance(i), obj.vo_time_horizon);
+                    safe(coasting) = safe(coasting) & ~blockedCoasting;
+                end
+                blockedAfterTurn = GuidanceController.velocityCollisions( ...
+                    delayedPositions(:, i), relativeVelocities(:, 2:end), ...
+                    planningRadii(i), delayedClearance(i), obj.vo_time_horizon - responseTime);
+                safe = safe & ~blockedAfterTurn;
             end
 
             activeMask = nominalBlocked | clearance < obj.influence_dist;
@@ -587,7 +615,7 @@ classdef GuidanceController < handle
             end
 
             if any(activeMask)
-                thrustScale = thrustScale * max(0.0, cos(theta - pose(3)));
+                thrustScale = thrustScale * max(0.0, cos(theta - state(3)));
             end
             obj.previousVoDirection = [cos(theta); sin(theta)];
         end

@@ -403,8 +403,8 @@ classdef ObstacleField2DTest < matlab.unittest.TestCase
 
             config.obstacles.method = 'vo';
             invalidFields = {'vo_time_horizon', 'vo_num_angles', 'vo_speed_scales', ...
-                'vo_w_heading', 'vo_w_speed', 'vo_dt_fd'};
-            invalidValues = {0, 3.5, [0; 1], -1, Inf, 0};
+                'vo_w_heading', 'vo_w_speed', 'vo_dt_fd', 'vo_planner_buffer'};
+            invalidValues = {0, 3.5, [0; 1], -1, Inf, 0, -0.01};
             for k = 1:numel(invalidFields)
                 badConfig = config.obstacles;
                 badConfig.(invalidFields{k}) = invalidValues{k};
@@ -422,7 +422,7 @@ classdef ObstacleField2DTest < matlab.unittest.TestCase
             guidance = GuidanceController(config.guidance, config.obstacles);
             path = SplinePath2D([0.0, 0.0; 25.0, 0.0], 0.05, false);
             state = zeros(6, 1);
-            snapshot = struct('centers', [18.2; 0.0], 'radii', 0.4);
+            snapshot = struct('centers', [24.2; 0.0], 'radii', 0.4);
 
             [~, ~, initial] = guidance.compute(state, path, snapshot);
             testCase.verifyFalse(initial.activeMask);
@@ -430,7 +430,7 @@ classdef ObstacleField2DTest < matlab.unittest.TestCase
 
             % At -2 m/s this obstacle blocks LOS within the VO horizon,
             % although the current clearance exceeds the influence distance.
-            snapshot.centers(1) = 18.0;
+            snapshot.centers(1) = 24.0;
             [cmd, ~, closing] = guidance.compute(state, path, snapshot);
             testCase.verifyTrue(closing.activeMask);
             testCase.verifyGreaterThan(closing.d_clear, config.obstacles.influence_dist);
@@ -441,6 +441,29 @@ classdef ObstacleField2DTest < matlab.unittest.TestCase
             guidance.reset();
             [~, ~, resetDiag] = guidance.compute(state, path, snapshot);
             testCase.verifyFalse(resetDiag.activeMask);
+        end
+
+        function testVOPlannerBufferChangesPredictionOnly(testCase)
+            arguments
+                testCase
+            end
+            config = init_robot_params();
+            path = SplinePath2D([0.0, 0.0; 10.0, 0.0], 0.05, false);
+            snapshot = struct('centers', [3.0; 1.50], 'radii', 0.4);
+            buffered = GuidanceController(config.guidance, config.obstacles);
+            config.obstacles.vo_planner_buffer = 0.0;
+            unbuffered = GuidanceController(config.guidance, config.obstacles);
+
+            [cmd, ~, diag] = buffered.compute(zeros(6, 1), path, snapshot);
+            [cmdUnbuffered, ~, diagUnbuffered] = unbuffered.compute(zeros(6, 1), path, snapshot);
+
+            expectedClearance = hypot(3.0, 1.50) - ...
+                (0.4 + config.obstacles.robot_radius + config.obstacles.safety_margin);
+            testCase.verifyEqual(diag.d_clear, expectedClearance, 'AbsTol', 1e-12);
+            testCase.verifyEqual(diag.d_clear, diagUnbuffered.d_clear);
+            testCase.verifyEqual(diagUnbuffered.f_rep_total, zeros(2, 1));
+            testCase.verifyGreaterThan(norm(diag.f_rep_total), 0.0);
+            testCase.verifyNotEqual(cmd, cmdUnbuffered);
         end
 
         function testVOStopsWhenAllCandidatesAreBlocked(testCase)
@@ -489,6 +512,21 @@ classdef ObstacleField2DTest < matlab.unittest.TestCase
                     ones(1, numel(hist.t)), 'AbsTol', 1e-12);
                 testCase.verifyTrue(any(vecnorm(hist.guidanceFTan, 2, 1) > 0.1), label);
             end
+        end
+
+        function testDefaultVOKeepsTrueClearanceAboveSafetyMargin(testCase)
+            arguments
+                testCase
+            end
+            config = init_robot_params();
+            config.debug = false;
+            config.terminal.plot = false;
+            config.animation.enabled = false;
+            hist = testCase.runObstacleClosedLoop(config);
+
+            testCase.verifyTrue(hist.goalReached(end));
+            testCase.verifyFalse(any(hist.collision));
+            testCase.verifyGreaterThan(min(hist.minClearance), config.obstacles.safety_margin);
         end
 
         function testAPFClosedLoopWithBeaconAidedEKFZeroCollisions(testCase)

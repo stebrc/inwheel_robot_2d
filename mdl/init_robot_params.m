@@ -134,11 +134,12 @@ function config = init_robot_params()
     % only the instantaneous snapshot of centers and radii (law-agnostic).
     config.obstacles.enabled = true;           % Enable obstacle avoidance
     config.obstacles.method = 'vo';            % 'vo' velocity obstacles or 'apf' potential fields
-    config.obstacles.vo_time_horizon = 3.5;    % Closest-approach prediction horizon [s]
+    config.obstacles.vo_time_horizon = 5.0;    % Closest-approach prediction horizon [s]
     config.obstacles.vo_num_angles = 37;        % Heading samples across [-pi, pi]
     config.obstacles.vo_speed_scales = [0.0, 0.35, 0.65, 1.0]; % Fractions of cruise speed
     config.obstacles.vo_w_heading = 1.0;       % Squared nominal velocity deviation weight
-    config.obstacles.vo_w_speed = 0.5;         % Squared speed reduction weight
+    config.obstacles.vo_w_speed = 0.15;        % Squared speed reduction weight
+    config.obstacles.vo_planner_buffer = 0.30; % Extra radius for VO prediction only [m]
     % Optional vo_dt_fd [s] supplies a fallback when compute omits dt.
     config.obstacles.robot_radius = 0.35;      % Robot radius [m]
     config.obstacles.safety_margin = 0.60;     % Additional safety margin [m] (absorbs EKF error + yaw lag)
