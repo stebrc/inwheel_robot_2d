@@ -161,8 +161,8 @@ function config = init_robot_params()
     % plus 2 faster factory-agent obstacles (AGV/forklift-like agents) cycling
     % back-and-forth across the S-curve at 1.4 m/s and 1.2 m/s.
 
-    % Real-Time Guidance Thought-Process Animation (Figure 15)
-    config.animation.enabled = true;                       % Enable live Fig 15 animation
+    % Real-Time Guidance Thought-Process Animation
+    config.animation.enabled = true;                       % Enable live guidance animation
     config.animation.frame_stride = 10;                    % Render every N-th simulation step
     config.animation.pause_dt = 0.02;                      % Per-frame pause [s]
     config.animation.save_gif = false;                     % Export animation to animated GIF
@@ -171,5 +171,5 @@ function config = init_robot_params()
 
     % Global Debug and Visualization Flags
     config.debug = true;               % High-level simulation progress logging
-    config.terminal.plot = true;       % Enable post-run diagnostics and live Fig 15 animation
+    config.terminal.plot = true;       % Enable post-run diagnostics and live guidance animation
 end

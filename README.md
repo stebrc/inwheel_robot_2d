@@ -10,7 +10,7 @@ This project models, guides, allocates, controls, and simulates a **2D planar di
 
 The closed loop also includes a noisy strapdown 2D IMU sensor model (`IMUSensor2D`), a configurable fixed beacon array (`RangeBearingSensor2D`), a weighted nonlinear least-squares multilateration estimator (`MultilaterationEstimator`), and a 6-state Extended Kalman Filter (`KalmanFilter2D`). IMU prediction runs at every time step, producing IMU-only dead reckoning that naturally drifts. When `config.beacons.enabled = true`, the EKF is periodically corrected by a global 2D position fix $`\mathbf{p}_{ml}`$ computed from noisy beacon ranges and body-frame bearings, with an analytically propagated position covariance $`\mathbf{R}_{pos}`$ (not a hardcoded constant) applied through the Joseph-form update `KalmanFilter2D.updatePosition`. Setting `config.beacons.enabled = false` isolates the drifting IMU-only dead-reckoning baseline so both modes can be compared directly. `GuidanceController` and `ThrustThetaController` consume the estimated state $`\hat{\mathbf{x}}`$ when `config.ekf.enabled = true` (or the true state $`\mathbf{x}_{\mathrm{true}}`$ when disabled for nominal comparison), closing the loop on the estimate.
 
-The closed loop supports static and moving circular obstacles (`ObstacleField2D`). Guidance uses only snapshots of obstacle centers and radii. Select velocity obstacles (VO, the project default) or artificial potential fields (APF) with `config.obstacles.method`. Both modes log the guidance vectors for the Figure 15 animation alongside obstacle centers, true minimum clearance, and collision flags.
+The closed loop supports static and moving circular obstacles (`ObstacleField2D`). Guidance uses only snapshots of obstacle centers and radii. Select velocity obstacles (VO, the project default) or artificial potential fields (APF) with `config.obstacles.method`. Both modes log the guidance vectors for the live guidance animation alongside obstacle centers, true minimum clearance, and collision flags.
 
 The codebase follows MATLAB R2023b+ OOP engineering standards: strict `arguments` validation, explicit valid defaults on all constrained `classdef` properties, custom error identifiers, SI physical units, decoupled configuration, optional diagnostic plots, and `matlab.unittest.TestCase` verification—using **only base MATLAB** (no Curve Fitting, Mapping, or Optimization Toolboxes required).
 
@@ -328,7 +328,7 @@ $$
 
 While the nominal velocity is blocked, the consistency term is $0.25v_{\mathrm{cruise}}^2\|\mathbf{u}_{\mathrm{cand}}-\mathbf{u}_{\mathrm{prev}}\|_2^2$ for moving candidates. The chosen speed fraction $s^\star$ scales nominal thrust, with an additional $\max(0,\cos e_\psi)$ factor when avoidance is active. If every sampled candidate is blocked, VO cuts drive thrust and commands a turn away from the nominal threat when one is present.
 
-VO uses the Figure 15 fields for the outward direction of the strongest nominal threat (`f_rep_total`), the chosen directional deviation (`f_tan_total = u_blend - u_los`), and the signed inflated clearance (`d_clear`). Its `activeMask` includes obstacles that block the nominal prediction or are within the configured influence distance.
+VO uses the live guidance animation fields for the outward direction of the strongest nominal threat (`f_rep_total`), the chosen directional deviation (`f_tan_total = u_blend - u_los`), and the signed inflated clearance (`d_clear`). Its `activeMask` includes obstacles that block the nominal prediction or are within the configured influence distance.
 
 #### Artificial potential fields (`'apf'`)
 
@@ -423,7 +423,7 @@ d_{\mathrm{clear},i} &= \|\hat{\mathbf{p}} - \mathbf{c}_i\|_2 - R_{\mathrm{eff},
 \end{aligned}
 ```
 
-`Simulator` logs these arrays at every simulation step (`guidanceULos`, `guidanceFRep`, `guidanceFTan`, `guidanceUBlend`, `guidanceActiveMask`, `guidanceDClear`, plus `guidancePosition` for the exact feedback position $`\hat{\mathbf{p}}`$) so Figure 15 replays the exact closed-loop decisions without re-running dynamics.
+`Simulator` logs these arrays at every simulation step (`guidanceULos`, `guidanceFRep`, `guidanceFTan`, `guidanceUBlend`, `guidanceActiveMask`, `guidanceDClear`, plus `guidancePosition` for the exact feedback position $`\hat{\mathbf{p}}`$) so the live guidance animation replays the exact closed-loop decisions without re-running dynamics.
 
 ### Kinetic Energy & Physical Invariants
 
@@ -492,7 +492,7 @@ clearance, and guidance vectors for the diagnostic plots and live animation.
 - [`MultilaterationEstimator.m`](src/MultilaterationEstimator.m) — Weighted NLLS fix + analytical covariance propagation
 - [`KalmanFilter2D.m`](src/KalmanFilter2D.m) — 6-state EKF with IMU prediction & Joseph position/gyro updates
 - [`ObstacleField2D.m`](src/ObstacleField2D.m) — Static/factory repetitive circular obstacles, internal motion, snapshot & clearance
-- [`Simulator.m`](src/Simulator.m) — Orchestrator, closed loop, logging, grouped diagnostics & live Fig 15 animation
+- [`Simulator.m`](src/Simulator.m) — Orchestrator, closed loop, logging, grouped diagnostics & live guidance animation
 
 ### Unit tests
 
@@ -639,7 +639,7 @@ The defaults are defined in [`mdl/init_robot_params.m`](mdl/init_robot_params.m)
 
 | Field | Type / Size | Default | Units | Description |
 | --- | --- | --- | --- | --- |
-| `config.animation.enabled` | `(1,1) logical` | `true` | — | Enables live Figure 15 guidance thought-process animation during `sim.run()` |
+| `config.animation.enabled` | `(1,1) logical` | `true` | — | Enables the live guidance thought-process animation during `sim.run()` |
 | `config.animation.frame_stride` | `(1,1) double` | `10` | steps | Render every N-th simulation step (`dt = 0.005 s` gives frames every `0.05 s` of sim time) |
 | `config.animation.pause_dt` | `(1,1) double` | `0.02` | s | Per-frame pause pacing the animation |
 | `config.animation.save_gif` | `(1,1) logical` | `false` | — | Export animation frames to an animated GIF via base-MATLAB `getframe`/`rgb2ind`/`imwrite` |
@@ -651,7 +651,7 @@ The defaults are defined in [`mdl/init_robot_params.m`](mdl/init_robot_params.m)
 | Field | Type / Size | Default | Units | Description |
 | --- | --- | --- | --- | --- |
 | `config.debug` | `(1,1) logical` | `true` | — | High-level progress logging |
-| `config.terminal.plot` | `(1,1) logical` | `true` | — | Enables post-run diagnostics and live Figure 15 animation (when `config.animation.enabled = true`) |
+| `config.terminal.plot` | `(1,1) logical` | `true` | — | Enables post-run diagnostics and the live guidance animation (when `config.animation.enabled = true`) |
 
 ---
 
@@ -667,7 +667,7 @@ main
 
 Because `main.m` runs as a script starting with `close all; clear; clc;`, all objects and logged telemetry (`config`, `path`, `guidance`, `controller`, `allocator`, `robot`, `imu`, `ekf`, `beacons`, `mlEstimator`, `obstacles`, `sim`, and `results`) remain in the base workspace after execution.
 
-The script runs the guided S-curve simulation and stops at goal arrival or `t_end`. With `config.terminal.plot = true`, the full configuration opens seven post-run diagnostic windows.
+The script runs the guided S-curve simulation and stops at goal arrival or `t_end`. With `config.terminal.plot = true`, the full configuration opens seven post-run diagnostic windows. All figures start at 1040 × 700 pixels, and MATLAB assigns numbers as the windows open.
 
 | Window | Contents |
 | --- | --- |
@@ -679,11 +679,11 @@ The script runs the guided S-curve simulation and stops at goal arrival or `t_en
 | Beacon Geometry & Multilateration Fixes | Beacon locations, trajectory, fixes, and covariance ellipses on equal spatial axes |
 | 2D XY Obstacle Avoidance Trajectory | Robot path, obstacle travel segments and safety rings, and the closest-approach or collision marker |
 
-**Figure 15** shows live guidance during `sim.run()` in a single pre-allocated 2D `axis equal` view with fixed limits covering the spline, waypoints, goal zone, and obstacle travel corridors (faint dashed lines). Handles are created once and updated in-place via `XData`/`YData`/`UData`/`VData` (no per-frame `cla`) every `frame_stride` steps: filled physical obstacle circles $`r_i`$, dotted inflated rings $`R_{\mathrm{eff},i}`$, active-only influence rings $`d_{\mathrm{inf}}`$, amber/red active highlighting versus slate-gray inactive styling, true robot body $`\mathbf{x}_{\mathrm{true}}`$, estimate marker $`\hat{\mathbf{x}}`$, fading robot and obstacle trails, look-ahead marker $`\mathbf{p}_{la}`$ with dashed line from $`\hat{\mathbf{p}}`$, and thought-process arrows from $`\hat{\mathbf{p}}`$: blue $`\mathbf{u}_{\mathrm{los}}`$, red $`\mathbf{f}_{\mathrm{rep,total}}`$, magenta $`\mathbf{f}_{\mathrm{tan,total}}`$, and thick green $`\mathbf{u}_{\mathrm{blend}}`$. A short heading tick shows the true chassis orientation. With beacons enabled, the view also shows labeled beacon triangles and holds a translucent marker at the latest valid multilateration fix. A top-left HUD reports time $`t`$ [s], minimum true clearance [m], active obstacle count, $`T_{\mathrm{cmd}}`$ [N], and mode (`NOMINAL LOS` or `AVOIDING`). Set `config.animation.save_gif = true` to export frames to `config.animation.gif_filename` using base-MATLAB `getframe` → `rgb2ind` → `imwrite(..., 'gif', 'WriteMode', 'append')`. Tune playback with `frame_stride`, `pause_dt`, and `trail_length`.
+**Guidance Thought Process Animation** shows live guidance during `sim.run()` in a single pre-allocated 2D `axis equal` view with fixed limits covering the spline, waypoints, goal zone, and obstacle travel corridors (faint dashed lines). Handles are created once and updated in-place via `XData`/`YData`/`UData`/`VData` (no per-frame `cla`) every `frame_stride` steps: filled physical obstacle circles $`r_i`$, dotted inflated rings $`R_{\mathrm{eff},i}`$, active-only influence rings $`d_{\mathrm{inf}}`$, amber/red active highlighting versus slate-gray inactive styling, true robot body $`\mathbf{x}_{\mathrm{true}}`$, estimate marker $`\hat{\mathbf{x}}`$, fading robot and obstacle trails, look-ahead marker $`\mathbf{p}_{la}`$ with dashed line from $`\hat{\mathbf{p}}`$, and thought-process arrows from $`\hat{\mathbf{p}}`$: blue $`\mathbf{u}_{\mathrm{los}}`$, red $`\mathbf{f}_{\mathrm{rep,total}}`$, magenta $`\mathbf{f}_{\mathrm{tan,total}}`$, and thick green $`\mathbf{u}_{\mathrm{blend}}`$. A short heading tick shows the true chassis orientation. With beacons enabled, the view also shows labeled beacon triangles and holds a translucent marker at the latest valid multilateration fix. A top-left HUD reports time $`t`$ [s], minimum true clearance [m], active obstacle count, $`T_{\mathrm{cmd}}`$ [N], and mode (`NOMINAL LOS` or `AVOIDING`). Set `config.animation.save_gif = true` to export frames to `config.animation.gif_filename` using base-MATLAB `getframe` → `rgb2ind` → `imwrite(..., 'gif', 'WriteMode', 'append')`. Tune playback with `frame_stride`, `pause_dt`, and `trail_length`.
 
 [View an example guidance animation](obstacle_avoidance_guidance.gif) (GIF).
 
-Legacy command-schedule mode shows the trajectory, angle tracking, and dynamics. The minimum-clearance panel and obstacle map appear when obstacles are logged. The estimated trajectory and state estimation windows require an EKF. The multilateration error panel and beacon map require valid beacon fixes. Live Figure 15 requires guided mode with obstacles, `config.terminal.plot = true`, and `config.animation.enabled = true`.
+Legacy command-schedule mode shows the trajectory, angle tracking, and dynamics. The minimum-clearance panel and obstacle map appear when obstacles are logged. The estimated trajectory and state estimation windows require an EKF. The multilateration error panel and beacon map require valid beacon fixes. Live guidance animation requires guided mode with obstacles, `config.terminal.plot = true`, and `config.animation.enabled = true`.
 
 ### 2. Run the Full Unit Test Suite
 

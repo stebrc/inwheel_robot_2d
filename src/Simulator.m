@@ -36,9 +36,8 @@ classdef Simulator < handle
     % (e_psi), arc-length progress, look-ahead targets, signed curvature
     % (kappa), wrenches, wheel thrusts, kinetic energy, and the exact guidance
     % thought-process vectors (u_los, f_rep_total, f_tan_total, u_blend,
-    % activeMask, d_clear). Generates 14 dedicated post-run diagnostic figures
-    % (Figures 1-14) plus an optional live Figure 15 guidance thought-process
-    % animation gated behind config.terminal.plot and config.animation.enabled.
+    % activeMask, d_clear). Post-run diagnostics and live guidance animation
+    % are gated by config.terminal.plot and config.animation.enabled.
     %
     % References:
     %   Fossen, T. I. (2021). Handbook of Marine Craft Hydrodynamics and
@@ -337,7 +336,7 @@ classdef Simulator < handle
                 obj.obstacles.reset();
             end
 
-            % Optional live Figure 15 guidance thought-process animation
+            % Optional live guidance thought-process animation
             anim = [];
             gifFirst = true;
             if obj.animationConfig.enabled && ...
@@ -508,7 +507,7 @@ classdef Simulator < handle
 
                 recordedSteps = stepIdx;
 
-                % Live Figure 15 update (pre-created handles, no full redraw)
+                % Live guidance animation update (pre-created handles, no full redraw)
                 if ~isempty(anim)
                     % Beacon updates can fall between rendered frames.
                     if ~isempty(anim.handles.mlFix) && obj.history.mlConverged(stepIdx)
@@ -616,7 +615,7 @@ classdef Simulator < handle
 
     methods (Access = private)
         function anim = initGuidanceAnimation(obj)
-            % initGuidanceAnimation Builds the live Figure 15 handles once.
+            % initGuidanceAnimation Builds the live guidance animation handles once.
             % Static background elements are drawn here; dynamic elements are
             % pre-created with NaN/zero data and updated in-place every frame.
             arguments
@@ -642,11 +641,7 @@ classdef Simulator < handle
             unitX = cos(phi);
             unitY = sin(phi);
 
-            fig = figure(15);
-            clf(fig);
-            set(fig, 'Name', 'Fig 15: Guidance Thought Process Animation', ...
-                'NumberTitle', 'off', 'Color', 'w', ...
-                'Position', [80, 80, 1040, 620]);
+            fig = Simulator.createFigure('Guidance Thought Process Animation');
             ax = axes('Parent', fig);
             hold(ax, 'on');
             grid(ax, 'on');
@@ -830,7 +825,7 @@ classdef Simulator < handle
 
             xlabel(ax, 'X [m]');
             ylabel(ax, 'Y [m]');
-            title(ax, 'Fig 15: Guidance Thought Process Animation');
+            title(ax, 'Guidance Thought Process Animation');
 
             anim = struct();
             anim.fig = fig;
@@ -1067,7 +1062,7 @@ classdef Simulator < handle
                 any(~isnan(obj.history.mlPosition(1, :)));
             hasObstacleHistory = obj.hasObstacles && size(obj.history.obstacleCenters, 2) > 0;
 
-            obj.plotFigure1TrajectoryAndVectors();
+            obj.plotTrajectoryAndVectors();
             tracking = Simulator.createTimeSeriesLayout('Tracking & Clearance', ...
                 1 + 2 * obj.useGuidance + hasObstacleHistory);
             obj.plotAngleTracking(tracking);
@@ -1077,7 +1072,7 @@ classdef Simulator < handle
             end
             if hasObstacleHistory
                 obj.plotMinimumClearance(tracking);
-                obj.plotFigure13ObstacleAvoidance();
+                obj.plotObstacleAvoidance();
             end
 
             dynamics = Simulator.createTimeSeriesLayout('Robot Dynamics', 3);
@@ -1086,20 +1081,20 @@ classdef Simulator < handle
             obj.plotKineticEnergy(dynamics);
 
             if obj.hasEKF
-                obj.plotFigure8TrajectoryDegradation();
+                obj.plotTrajectoryDegradation();
                 estimation = Simulator.createTimeSeriesLayout('State Estimation', 2 + hasBeaconFixes);
                 obj.plotEstimationErrors(estimation);
                 obj.plotHeadingAndIMU(estimation);
                 if hasBeaconFixes
                     obj.plotMultilaterationErrorVsEKF(estimation);
-                    obj.plotFigure11BeaconGeometryAndFixes();
+                    obj.plotBeaconGeometryAndFixes();
                 end
             end
         end
 
-        function plotFigure1TrajectoryAndVectors(obj)
-            % Figure 1: 2D XY path following with heading (psi) & course (chi) arrows.
-            Simulator.createFigure('Fig 1: 2D XY Path Following & Orientation Vectors', 1);
+        function plotTrajectoryAndVectors(obj)
+            % 2D XY path following with heading (psi) & course (chi) arrows.
+            Simulator.createFigure('2D XY Path Following & Orientation Vectors');
             hold on;
 
             s = obj.history.state;
@@ -1291,9 +1286,9 @@ classdef Simulator < handle
             legend(ax, 'Location', 'best');
         end
 
-        function plotFigure8TrajectoryDegradation(obj)
-            % Figure 8: True vs. EKF-estimated trajectory and path degradation.
-            Simulator.createFigure('Fig 8: True vs. Estimated Trajectory & Path Degradation', 8);
+        function plotTrajectoryDegradation(obj)
+            % True vs. EKF-estimated trajectory and path degradation.
+            Simulator.createFigure('True vs. Estimated Trajectory & Path Degradation');
             hold on;
 
             if obj.useGuidance
@@ -1402,9 +1397,9 @@ classdef Simulator < handle
             legend(ax, 'Location', 'best');
         end
 
-        function plotFigure11BeaconGeometryAndFixes(obj)
-            % Figure 11: Beacon geometry, true/estimated paths, ML fixes & 2-sigma ellipses.
-            Simulator.createFigure('Fig 11: Beacon Geometry & Multilateration Fixes', 11);
+        function plotBeaconGeometryAndFixes(obj)
+            % Beacon geometry, true/estimated paths, ML fixes & 2-sigma ellipses.
+            Simulator.createFigure('Beacon Geometry & Multilateration Fixes');
             hold on;
 
             if obj.useGuidance
@@ -1515,10 +1510,10 @@ classdef Simulator < handle
             legend(ax, 'Location', 'best');
         end
 
-        function plotFigure13ObstacleAvoidance(obj)
-            % Figure 13: 2D XY obstacle avoidance with initial/final obstacles,
+        function plotObstacleAvoidance(obj)
+            % 2D XY obstacle avoidance with initial/final obstacles,
             % travel segments, inflated safety rings, and collision-free marker.
-            Simulator.createFigure('Fig 13: 2D XY Obstacle Avoidance Trajectory', 13);
+            Simulator.createFigure('2D XY Obstacle Avoidance Trajectory');
             hold on;
 
             if obj.useGuidance
@@ -1747,19 +1742,16 @@ classdef Simulator < handle
         end
 
         function layout = createTimeSeriesLayout(figTitle, panelCount)
-            height = min(0.90, 0.22 + 0.18 * panelCount);
-            fig = figure('Name', figTitle, 'NumberTitle', 'off', 'Color', 'w', ...
-                'Units', 'normalized', 'OuterPosition', [0.08, 0.96 - height, 0.76, height]);
+            fig = Simulator.createFigure(figTitle);
             layout = tiledlayout(fig, panelCount, 1, ...
                 'TileSpacing', 'compact', 'Padding', 'compact');
             xlabel(layout, 'Time [s]');
         end
 
-        function fig = createFigure(figTitle, figIdx)
-            % createFigure Creates a consistently styled standalone figure window.
-            offset = 30 * (figIdx - 1);
-            fig = figure('Name', figTitle, 'Color', 'w', ...
-                'Position', [80 + offset, 120 - min(offset, 80), 860, 520]);
+        function fig = createFigure(figTitle)
+            % Use one window size and let MATLAB number figures as they open.
+            fig = figure('Name', figTitle, 'NumberTitle', 'on', 'Color', 'w', ...
+                'WindowStyle', 'normal', 'Units', 'pixels', 'Position', [70, 40, 1040, 700]);
         end
 
         function unwrapped = unwrapAligned(angles, refStart)

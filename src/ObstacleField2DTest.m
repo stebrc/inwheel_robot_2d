@@ -500,7 +500,7 @@ classdef ObstacleField2DTest < matlab.unittest.TestCase
             config.obstacles.method = 'apf';
 
             % Noisy IMU, beacon-aided EKF, all three default obstacles,
-            % and Figure 15 disabled.
+            % and the live guidance animation disabled.
             hist = testCase.runObstacleClosedLoop(config);
 
             testCase.verifyTrue(hist.goalReached(end));
