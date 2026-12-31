@@ -76,9 +76,10 @@ classdef AStarPlanner2DTest < matlab.unittest.TestCase
                 testCase
             end
             fields = {'mode', 'resolution', 'grid_bounds', 'start_pos', ...
-                'end_pose', 'replan_period', 'smooth_path', 'goal_pos_tol', 'goal_yaw_tol', 'inflate_margin'};
+                'end_pose', 'replan_period', 'smooth_path', 'goal_pos_tol', 'goal_yaw_tol', ...
+                'inflate_margin', 'require_goal_yaw'};
             values = {'continuous', 0, [1; 0; -1; 1], [1, 0], [1; 0], ...
-                NaN, 1, 0, 4, -0.05};
+                NaN, 1, 0, 4, -0.05, 1};
             for k = 1:numel(fields)
                 config = struct(fields{k}, values{k});
                 testCase.verifyError(@() AStarPlanner2D(config), 'AStarPlanner2D:InvalidConfig', fields{k});
@@ -120,6 +121,7 @@ classdef AStarPlanner2DTest < matlab.unittest.TestCase
             config.terminal.plot = false;
             config.sim.t_end = 25.0;
             config.planner.end_pose = [10; 0; pi/4];
+            config.planner.require_goal_yaw = true;
             % Keep the periodic interval longer than the run to isolate the
             % obstruction trigger in the online case.
             config.planner.replan_period = 30.0;
@@ -155,6 +157,34 @@ classdef AStarPlanner2DTest < matlab.unittest.TestCase
                     testCase.verifyGreaterThan(summary.avg_replan_ms, 0.0);
                 end
             end
+        end
+
+        function testDefaultRunStopsStrictlyInsidePositionTolerance(testCase)
+            arguments
+                testCase
+            end
+            config = init_robot_params();
+            config = rmfield(config, {'imu', 'ekf', 'beacons'});
+            config.debug = false;
+            config.terminal.plot = false;
+            config.animation.enabled = false;
+            config.obstacles.enabled = false;
+            config.sim.t_end = 0.1;
+            config.planner.goal_pos_tol = 0.25;
+            config.planner.end_pose = [0.25; 0; pi/2];
+            planner = AStarPlanner2D(config.planner, config.obstacles.robot_radius);
+            sim = Simulator(config, InWheelRobot2D(config.robot), ...
+                ControlAllocator(config.robot), ThrustThetaController(config.control), ...
+                planner, GuidanceController(config.guidance, config.obstacles));
+            sim.run();
+
+            history = sim.getHistory();
+            summary = history.planner.summary;
+            testCase.assertNumElements(history.t, 2);
+            testCase.verifyEqual(history.goalReached(:), [false; true]);
+            testCase.verifyEqual(history.T_cmd(end), 0.0);
+            testCase.verifyLessThan(summary.feedback_position_error, planner.goal_pos_tol);
+            testCase.verifyGreaterThan(summary.feedback_heading_error_deg, rad2deg(planner.goal_yaw_tol));
         end
 
         function testPeriodicReplanUsesCurrentPosition(testCase)

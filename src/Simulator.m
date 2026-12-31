@@ -474,7 +474,7 @@ classdef Simulator < handle
                 end
                 chi = ThrustThetaController.wrapAngleToPi(psi + beta);
 
-                if online && norm(xFeedback(1:2) - obj.planner.end_pose(1:2)) > obj.planner.goal_pos_tol
+                if online && norm(xFeedback(1:2) - obj.planner.end_pose(1:2)) >= obj.planner.goal_pos_tol
                     blocked = obj.planner.remainingPathBlocked( ...
                         obj.path.remainingWaypoints(xFeedback(1:2)), obsSnapshot);
                     due = t + 1e-10 >= nextReplan;
@@ -502,6 +502,9 @@ classdef Simulator < handle
                 if obj.useGuidance
                     [guidCmd, goalNow, gDiag] = obj.guidance.compute( ...
                         xFeedback, obj.path, obsSnapshot, dt);
+                    if usePlanner && ~obj.planner.require_goal_yaw
+                        goalNow = gDiag.d_goal < obj.planner.goal_pos_tol;
+                    end
                     TCmd = guidCmd(1);
                     thetaCmd = guidCmd(2);
                     if online && waitingForPath
@@ -1187,15 +1190,14 @@ classdef Simulator < handle
             hasObstacleHistory = obj.hasObstacles && size(obj.history.obstacleCenters, 2) > 0;
 
             obj.plotTrajectoryAndVectors();
-            tracking = Simulator.createTimeSeriesLayout('Tracking & Clearance', ...
-                1 + 2 * obj.useGuidance + hasObstacleHistory);
-            obj.plotAngleTracking(tracking);
+            tracking = Simulator.createFigure('Tracking & Clearance');
+            obj.plotAngleTracking(subplot(2, 2, 1, 'Parent', tracking));
             if obj.useGuidance
-                obj.plotSideslipAndCurvature(tracking);
-                obj.plotTrackingErrors(tracking);
+                obj.plotSideslipAndCurvature(subplot(2, 2, 2, 'Parent', tracking));
+                obj.plotTrackingErrors(subplot(2, 2, 3, 'Parent', tracking));
             end
             if hasObstacleHistory
-                obj.plotMinimumClearance(tracking);
+                obj.plotMinimumClearance(subplot(2, 2, 4, 'Parent', tracking));
                 obj.plotObstacleAvoidance();
             end
 
@@ -1293,9 +1295,8 @@ classdef Simulator < handle
             legend('Location', 'best');
         end
 
-        function plotAngleTracking(obj, layout)
+        function plotAngleTracking(obj, ax)
             % Path tangent, LOS command, heading, and course vs. time.
-            ax = nexttile(layout);
             hold(ax, 'on');
 
             t = obj.history.t;
@@ -1313,14 +1314,14 @@ classdef Simulator < handle
                 'LineWidth', 1.4, 'DisplayName', '\chi (course)');
 
             grid(ax, 'on');
+            xlabel(ax, 'Time [s]');
             ylabel(ax, 'Angle [deg]');
             title(ax, 'Angle Tracking');
             legend(ax, 'Location', 'best');
         end
 
-        function plotSideslipAndCurvature(obj, layout)
+        function plotSideslipAndCurvature(obj, ax)
             % Sideslip angle beta(t) vs. signed path curvature kappa(t).
-            ax = nexttile(layout);
 
             t = obj.history.t;
             betaDeg = rad2deg(obj.history.sideslipAngle);
@@ -1338,14 +1339,14 @@ classdef Simulator < handle
             ylabel(ax, 'Signed Curvature \kappa [1/m]');
 
             grid(ax, 'on');
-            title(ax, sprintf('Sideslip Angle & Path Curvature Coupling (max|\\beta|=%.2f deg, max|\\kappa|=%.2f 1/m)', ...
-                max(abs(betaDeg)), max(abs(kappa))));
+            xlabel(ax, 'Time [s]');
+            title(ax, {'Sideslip & Curvature', sprintf('max|\\beta|=%.2f deg, max|\\kappa|=%.2f 1/m', ...
+                max(abs(betaDeg)), max(abs(kappa)))});
             legend(ax, 'Location', 'best');
         end
 
-        function plotTrackingErrors(obj, layout)
+        function plotTrackingErrors(obj, ax)
             % Cross-track error e_y(t) and heading error e_psi(t).
-            ax = nexttile(layout);
 
             t = obj.history.t;
             ey = obj.history.crossTrackError;
@@ -1361,8 +1362,9 @@ classdef Simulator < handle
             ylabel(ax, 'Heading Error e_\psi [deg]');
 
             grid(ax, 'on');
-            title(ax, sprintf('Cross-Track & Heading Errors (max|e_y|=%.2f m, rms(e_y)=%.2f m)', ...
-                max(abs(ey)), sqrt(mean(ey.^2))));
+            xlabel(ax, 'Time [s]');
+            title(ax, {'Cross-Track & Heading Errors', sprintf('max|e_y|=%.2f m, rms(e_y)=%.2f m', ...
+                max(abs(ey)), sqrt(mean(ey.^2)))});
             legend(ax, 'Location', 'best');
         end
 
@@ -1756,24 +1758,24 @@ classdef Simulator < handle
             legend('Location', 'best');
         end
 
-        function plotMinimumClearance(obj, layout)
+        function plotMinimumClearance(obj, ax)
             % Minimum true obstacle clearance vs. time [m].
-            ax = nexttile(layout);
             hold(ax, 'on');
 
             t = obj.history.t;
             clearance = obj.history.minClearance;
             plot(ax, t, clearance, 'b-', 'LineWidth', 1.8, ...
-                'DisplayName', 'min_i (||p_{true} - c_i|| - r_i - r_{robot})');
+                'DisplayName', 'True clearance');
             yline(ax, 0.0, 'r--', 'Zero clearance', 'LineWidth', 1.2, ...
                 'DisplayName', 'Zero clearance');
             yline(ax, obj.obstacles.safetyMargin, 'k:', 'Safety margin', ...
                 'LineWidth', 1.2, 'DisplayName', 'Safety margin');
 
             grid(ax, 'on');
+            xlabel(ax, 'Time [s]');
             ylabel(ax, 'Minimum Clearance [m]');
-            title(ax, sprintf('Minimum Obstacle Clearance vs. Time (min=%.2f m, collisions=%d)', ...
-                min(clearance), nnz(obj.history.collision)));
+            title(ax, {'Minimum Clearance', sprintf('min=%.2f m, collisions=%d', ...
+                min(clearance), nnz(obj.history.collision))});
             legend(ax, 'Location', 'best');
         end
     end
@@ -1876,7 +1878,7 @@ classdef Simulator < handle
         function fig = createFigure(figTitle)
             % Use one window size and let MATLAB number figures as they open.
             fig = figure('Name', figTitle, 'NumberTitle', 'on', 'Color', 'w', ...
-                'WindowStyle', 'normal', 'Units', 'pixels', 'Position', [70, 40, 1040, 700]);
+                'WindowStyle', 'normal', 'Units', 'pixels', 'Position', [70, 40, 832, 560]);
         end
 
         function unwrapped = unwrapAligned(angles, refStart)

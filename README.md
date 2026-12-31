@@ -66,7 +66,8 @@ Set the start position and end pose in `config.planner.start_pos` and `config.pl
 | `resolution` | `0.40` m | Square grid cell width |
 | `replan_period` | `0.50` s | Online periodic replan interval |
 | `smooth_path` | `true` | Prune grid waypoints with clear line-of-sight shortcuts |
-| `goal_pos_tol` | `0.35` m | Goal position tolerance |
+| `goal_pos_tol` | `0.35` m | Stop once the feedback distance to the goal is strictly below this threshold |
+| `require_goal_yaw` | `false` | Also require the requested heading before stopping |
 | `goal_yaw_tol` | `deg2rad(5)` | Goal heading tolerance |
 | `inflate_margin` | `0.60` m | Planner inflation beyond obstacle and robot radii |
 
@@ -81,7 +82,7 @@ $$
 
 The search forbids a diagonal move if either adjacent orthogonal cell is occupied. Smoothing keeps straight segments clear of occupied cells and inflated disks. Blocked endpoints snap to the nearest free cell, and reachable exact endpoints are retained when their grid connectors are clear. A failed initial plan raises `AStarPlanner2D:NoPathFound` in the simulator. After a failed online replan, the simulator suppresses positive thrust while waiting for the next successful plan.
 
-Guidance projects the feedback position onto the active polyline and evaluates a look-ahead point at station $s^\star = \min(s_{\mathrm{closest}} + L_d, s_{\mathrm{total}})$. It slows before reaching the terminal position tolerance, then commands zero thrust and the requested heading. Arrival requires both the position tolerance and the wrapped yaw tolerance relative to the requested pose, including when a planner endpoint had to be snapped.
+Guidance projects the feedback position onto the active polyline and evaluates a look-ahead point at station $s^\star = \min(s_{\mathrm{closest}} + L_d, s_{\mathrm{total}})$. It slows near the goal and commands zero thrust once the feedback distance to the requested goal is strictly below `goal_pos_tol`. With `require_goal_yaw = true`, the simulator waits at zero thrust for the wrapped yaw error to fall within `goal_yaw_tol`. A snapped planner endpoint leaves the goal distance measured to the originally requested position.
 
 The live animation updates the route in place. The obstacle trajectory plot shows the last active route, the configured start, and the end heading arrow. `results.planner.attempts` records each timestamp, trigger, planning time, expanded node count, success flag, and route snapshot. `results.planner.summary` reports initial and final active route lengths, distance traveled, replan totals and mean time, final true and feedback pose errors, minimum true clearance, and the number of simulation samples in collision. Run `main` with each mode to compare the summaries.
 
@@ -706,12 +707,12 @@ main
 
 Because `main.m` runs as a script starting with `close all; clear; clc;`, all objects and logged telemetry (`config`, `path`, `guidance`, `controller`, `allocator`, `robot`, `imu`, `ekf`, `beacons`, `mlEstimator`, `obstacles`, `sim`, and `results`) remain in the base workspace after execution.
 
-The script runs the guided A* simulation and stops at the requested pose or `t_end`. With `config.terminal.plot = true`, the full configuration opens seven post-run diagnostic windows. All figures start at 1040 × 700 pixels, and MATLAB assigns numbers as the windows open.
+The script runs the guided A* simulation and stops when the goal distance is below `config.planner.goal_pos_tol` or at `t_end`. With `config.terminal.plot = true`, the full configuration opens seven post-run diagnostic windows. All figures start at 832 × 560 pixels, and MATLAB assigns numbers as the windows open.
 
 | Window | Contents |
 | --- | --- |
 | 2D XY Path Following & Orientation Vectors | Active path, start and goal pose, and actual trajectory with heading and course arrows |
-| Tracking & Clearance | Angle tracking, sideslip and path curvature, cross-track and heading errors, and minimum obstacle clearance with collision and safety thresholds |
+| Tracking & Clearance | 2×2 grid with angle tracking, sideslip and path curvature, cross-track and heading errors, and minimum obstacle clearance with collision and safety thresholds |
 | Robot Dynamics | Body-frame velocities, wheel thrusts and saturation limits, and kinetic energy |
 | True vs. Estimated Trajectory & Path Degradation | True and estimated paths on equal spatial axes |
 | State Estimation | Position errors and covariance bounds, heading and raw IMU signals, and multilateration errors and bounds when fixes are available |

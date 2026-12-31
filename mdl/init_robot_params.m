@@ -60,7 +60,8 @@ function config = init_robot_params()
     config.planner.resolution = 0.40;
     config.planner.replan_period = 0.50;
     config.planner.smooth_path = true;
-    config.planner.goal_pos_tol = 0.35;
+    config.planner.goal_pos_tol = 0.35;     % Strict goal distance threshold [m]
+    config.planner.require_goal_yaw = false; % Optionally wait for goal heading
     config.planner.goal_yaw_tol = deg2rad(5);
     config.planner.inflate_margin = 0.60;
 

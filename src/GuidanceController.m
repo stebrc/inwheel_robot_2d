@@ -438,7 +438,7 @@ classdef GuidanceController < handle
             end
             if isPolyline
                 positionError = norm(pos - path.endPose(1:2));
-                alignGoal = positionError <= path.goalPosTol;
+                alignGoal = positionError < path.goalPosTol;
                 yawError = ThrustThetaController.wrapAngleToPi(state(3) - path.endPose(3));
                 goalReached = alignGoal && abs(yawError) <= path.goalYawTol;
                 if alignGoal

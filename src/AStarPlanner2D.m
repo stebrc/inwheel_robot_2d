@@ -11,6 +11,7 @@ classdef AStarPlanner2D
         replan_period (1,1) double {mustBeFinite, mustBePositive} = 0.50
         smooth_path (1,1) logical = true
         goal_pos_tol (1,1) double {mustBeFinite, mustBePositive} = 0.35
+        require_goal_yaw (1,1) logical = false
         goal_yaw_tol (1,1) double {mustBeFinite, mustBePositive} = deg2rad(5)
         inflate_margin (1,1) double {mustBeFinite, mustBeNonnegative} = 0.60
         robot_radius (1,1) double {mustBeFinite, mustBeNonnegative} = 0.35
@@ -27,7 +28,7 @@ classdef AStarPlanner2D
                 config (1,1) struct = struct()
                 robotRadius (1,1) double = 0.35
             end
-            flags = {'enabled', 'smooth_path'};
+            flags = {'enabled', 'smooth_path', 'require_goal_yaw'};
             vectors = {'start_pos', 'end_pose', 'grid_bounds'};
             positive = {'resolution', 'replan_period', 'goal_pos_tol', 'goal_yaw_tol'};
             fields = [flags, vectors, positive, {'mode', 'inflate_margin'}];
