@@ -18,9 +18,10 @@ classdef GuidanceController < handle
     %        R_eff,i = r_i + robot_radius + safety_margin
     %        d_clear,i = ||p_hat - c_i|| - R_eff,i
     %        n_i = (p_hat - c_i) / ||p_hat - c_i||
-    %      For each obstacle with d_clear,i < influence_dist, add a smooth
-    %      repulsive + tangential detour vector to the LOS unit vector. The
-    %      radial repulsion uses a quartic C1 smoothstep that concentrates
+    %      Velocity obstacles (VO) search headings and speeds using the
+    %      closest approach over a finite horizon. Artificial potential fields
+    %      (APF) add a smooth repulsive + tangential detour to the LOS unit
+    %      vector. The radial repulsion uses a quartic C1 smoothstep that concentrates
     %      authority near R_eff while vanishing at influence_dist, and its
     %      radial component is attenuated for obstacles behind the LOS. The
     %      tangent side is locked on first detection to prevent oscillation on
@@ -69,7 +70,21 @@ classdef GuidanceController < handle
         debug (1,1) logical = false                                    % Debug logging flag
     end
 
+    properties (SetAccess = private)
+        method (1,1) string {mustBeMember(method, ["apf", "vo"])} = "apf"
+        v_cruise (1,1) double {mustBeFinite, mustBePositive} = 4.0
+        vo_time_horizon (1,1) double {mustBeFinite, mustBePositive} = 3.5
+        vo_num_angles (1,1) double {mustBeFinite, mustBeInteger, mustBePositive} = 37
+        vo_speed_scales (1,:) double {mustBeFinite, mustBeNonempty, ...
+            mustBeGreaterThanOrEqual(vo_speed_scales, 0), ...
+            mustBeLessThanOrEqual(vo_speed_scales, 1)} = [0.0, 0.35, 0.65, 1.0]
+        vo_w_heading (1,1) double {mustBeFinite, mustBeNonnegative} = 1.0
+        vo_w_speed (1,1) double {mustBeFinite, mustBeNonnegative} = 0.5
+        vo_dt_fd (1,1) double {mustBeFinite, mustBeNonnegative} = 0.0 % Zero disables the fallback
+    end
+
     properties (Access = private)
+        previousVoDirection (2,:) double {mustBeFinite} = zeros(2, 0)
         lastArcLength (1,1) double {mustBeFinite, mustBeNonnegative} = 0.0
         hasStarted (1,1) logical = false
         avoidSides (1,:) double = zeros(1, 0)                          % Locked detour side per obstacle
@@ -84,10 +99,10 @@ classdef GuidanceController < handle
             % Optional fields: k_kappa, k_ey, useCrossTrackScaling, debug.
             % Optional second argument obstacle_config supplies robot_radius,
             % safety_margin, influence_dist, and k_rep (e.g., config.obstacles),
-            % plus optional emergency_clearance, pivot_clearance,
-            % closing_speed_gain, max_closing_boost, and radial_behind_factor.
+            % plus optional APF tuning or method='vo' and VO tuning fields.
+            % Optional config.v_cruise sets the VO nominal straight-line speed [m/s].
             arguments
-                config (1,1) struct
+                config (1,1) struct = struct('L_d', 1.2, 'T_nom', 18.0, 'r_goal', 0.50)
                 obstacle_config (1,1) struct = struct()
             end
 
@@ -122,24 +137,36 @@ classdef GuidanceController < handle
                 obj.debug = logical(config.debug);
             end
 
+            if isfield(config, 'v_cruise')
+                obj.v_cruise = GuidanceController.validatePositiveScalar(config.v_cruise, 'v_cruise');
+            end
+            if isfield(obstacle_config, 'method')
+                rawMethod = obstacle_config.method;
+                if ~((ischar(rawMethod) && isrow(rawMethod)) || ...
+                        (isstring(rawMethod) && isscalar(rawMethod) && ~ismissing(rawMethod))) || ...
+                        ~any(strcmp(rawMethod, {'apf', 'vo'}))
+                    error('PIDProject:Guidance:InvalidObstacleMethod', ...
+                        'Obstacle avoidance method must be ''apf'' or ''vo''.');
+                end
+                obj.method = string(rawMethod);
+            end
+
             if ~isempty(fieldnames(obstacle_config))
                 requiredObsFields = {'robot_radius', 'safety_margin', ...
                     'influence_dist', 'k_rep'};
                 for i = 1:numel(requiredObsFields)
-                    if ~isfield(obstacle_config, requiredObsFields{i})
+                    name = requiredObsFields{i};
+                    if isfield(obstacle_config, name)
+                        if strcmp(name, 'influence_dist')
+                            obj.(name) = GuidanceController.validatePositiveScalar(obstacle_config.(name), name);
+                        else
+                            obj.(name) = GuidanceController.validateNonnegativeScalar(obstacle_config.(name), name);
+                        end
+                    elseif obj.method == "apf"
                         error('PIDProject:Guidance:MissingObstacleConfig', ...
-                            'Obstacle config struct is missing required field: %s', ...
-                            requiredObsFields{i});
+                            'Obstacle config struct is missing required field: %s', name);
                     end
                 end
-                obj.robot_radius = GuidanceController.validateNonnegativeScalar( ...
-                    obstacle_config.robot_radius, 'robot_radius');
-                obj.safety_margin = GuidanceController.validateNonnegativeScalar( ...
-                    obstacle_config.safety_margin, 'safety_margin');
-                obj.influence_dist = GuidanceController.validatePositiveScalar( ...
-                    obstacle_config.influence_dist, 'influence_dist');
-                obj.k_rep = GuidanceController.validateNonnegativeScalar( ...
-                    obstacle_config.k_rep, 'k_rep');
                 if isfield(obstacle_config, 'emergency_clearance')
                     obj.emergency_clearance = GuidanceController.validateNonnegativeScalar( ...
                         obstacle_config.emergency_clearance, 'emergency_clearance');
@@ -174,6 +201,8 @@ classdef GuidanceController < handle
                 end
             end
 
+            obj.configureVelocityObstacles(obstacle_config);
+
             if obj.debug
                 fprintf('[GuidanceController] Initialized: L_d=%.2f m, T_nom=%.2f N, r_goal=%.2f m, k_kappa=%.2f\n', ...
                     obj.L_d, obj.T_nom, obj.r_goal, obj.k_kappa);
@@ -187,9 +216,8 @@ classdef GuidanceController < handle
             %   radii   (1xM) instantaneous obstacle radii [m]
             % Optional dt (positive scalar [s]) enables a law-agnostic
             % finite-difference estimate of obstacle velocity from consecutive
-            % snapshots for closing-speed repulsion boosting. Only snapshot
-            % centers and radii are used; no obstacle motion model is assumed
-            % or accessed.
+            % snapshots for APF closing-speed boosting or VO prediction.
+            % VO uses vo_dt_fd when dt is omitted and a fallback is configured.
             arguments
                 obj
                 state (6,1) double {mustBeFinite}
@@ -202,6 +230,11 @@ classdef GuidanceController < handle
             if hasDt && (~isfinite(dt) || dt <= 0)
                 error('PIDProject:Guidance:InvalidTimeStep', ...
                     'Optional dt must be a finite positive real scalar [s].');
+            end
+
+            if ~hasDt && obj.method == "vo" && obj.vo_dt_fd > 0
+                dt = obj.vo_dt_fd;
+                hasDt = true;
             end
 
             [obsCenters, obsRadii] = obj.parseObstacleSnapshot(obstacleSnapshot);
@@ -283,7 +316,20 @@ classdef GuidanceController < handle
             activeMask = false(1, M);
             dClearVec = zeros(1, M);
 
-            if M > 0
+            if M > 0 && obj.method == "vo"
+                rEff = obsRadii + obj.robot_radius + obj.safety_margin;
+                [thetaCmd, obstacleThrustScale, fRepTotal, activeMask, dClearVec] = ...
+                    obj.solveVelocityObstacles(state(1:3), thetaNom, uLos, ...
+                    obsCenters, obsVelocities, rEff);
+                obstacleActive = any(activeMask);
+                if obstacleActive
+                    obstacleMinClearance = min(dClearVec(activeMask));
+                end
+                fTanTotal = [cos(thetaCmd); sin(thetaCmd)] - uLos;
+                TCmd = TCmd * obstacleThrustScale;
+                obstacleHeadingOffset = atan2(sin(thetaCmd - thetaNom), ...
+                    cos(thetaCmd - thetaNom));
+            elseif M > 0
                 if numel(obj.avoidSides) < M
                     obj.avoidSides = [obj.avoidSides, zeros(1, M - numel(obj.avoidSides))];
                 elseif numel(obj.avoidSides) > M
@@ -382,6 +428,8 @@ classdef GuidanceController < handle
                     obstacleHeadingOffset = atan2(sin(thetaCmd - thetaNom), ...
                         cos(thetaCmd - thetaNom));
                 end
+            else
+                obj.previousVoDirection = zeros(2, 0);
             end
             uBlend = [cos(thetaCmd); sin(thetaCmd)];
 
@@ -429,10 +477,121 @@ classdef GuidanceController < handle
             obj.avoidSides = zeros(1, 0);
             obj.prevCenters = zeros(2, 0);
             obj.hasPrevCenters = false;
+            obj.previousVoDirection = zeros(2, 0);
         end
     end
 
     methods (Access = private)
+        function configureVelocityObstacles(obj, config)
+            positiveFields = {'vo_time_horizon', 'vo_dt_fd'};
+            for k = 1:numel(positiveFields)
+                name = positiveFields{k};
+                if isfield(config, name)
+                    obj.(name) = GuidanceController.validatePositiveScalar(config.(name), name);
+                end
+            end
+            if isfield(config, 'vo_num_angles')
+                count = GuidanceController.validatePositiveScalar(config.vo_num_angles, 'vo_num_angles');
+                if count ~= fix(count)
+                    error('PIDProject:Guidance:InvalidValue', ...
+                        'Parameter vo_num_angles must be a positive integer.');
+                end
+                obj.vo_num_angles = count;
+            end
+            if isfield(config, 'vo_speed_scales')
+                scales = config.vo_speed_scales;
+                if ~(isa(scales, 'double') && isreal(scales) && isrow(scales) && ...
+                        ~isempty(scales) && all(isfinite(scales) & scales >= 0 & scales <= 1))
+                    error('PIDProject:Guidance:InvalidValue', ...
+                        'Parameter vo_speed_scales must be a nonempty double row vector in [0, 1].');
+                end
+                obj.vo_speed_scales = scales;
+            end
+            if isfield(config, 'vo_w_heading')
+                obj.vo_w_heading = GuidanceController.validateNonnegativeScalar( ...
+                    config.vo_w_heading, 'vo_w_heading');
+            end
+            if isfield(config, 'vo_w_speed')
+                obj.vo_w_speed = GuidanceController.validateNonnegativeScalar( ...
+                    config.vo_w_speed, 'vo_w_speed');
+            end
+        end
+
+        function [theta, thrustScale, escape, activeMask, clearance] = ...
+                solveVelocityObstacles(obj, pose, thetaNom, uLos, centers, velocities, radii)
+            cruise = obj.v_cruise;
+            relativePositions = centers - pose(1:2);
+            clearance = vecnorm(relativePositions, 2, 1) - radii;
+
+            % Include LOS even with an even angular count or a singleton grid.
+            offsets = 0;
+            if obj.vo_num_angles > 1
+                grid = linspace(-pi, pi, obj.vo_num_angles);
+                offsets = [0, grid(grid ~= 0)];
+            end
+            [headings, scales] = ndgrid(thetaNom + offsets, ...
+                sort(obj.vo_speed_scales, 'descend'));
+            headings = headings(:).';
+            scales = scales(:).';
+            directions = [cos(headings); sin(headings)];
+            candidates = cruise * (directions .* scales);
+            nominal = cruise * uLos;
+
+            safe = true(size(scales));
+            nominalBlocked = false(size(radii));
+            nominalClearance = Inf(size(radii));
+            for i = 1:numel(radii)
+                relativeVelocities = [nominal, candidates] - velocities(:, i);
+                [blocked, closestClearance] = GuidanceController.velocityCollisions( ...
+                    relativePositions(:, i), relativeVelocities, ...
+                    radii(i), clearance(i), obj.vo_time_horizon);
+                nominalBlocked(i) = blocked(1);
+                nominalClearance(i) = closestClearance(1);
+                safe = safe & ~blocked(2:end);
+            end
+
+            activeMask = nominalBlocked | clearance < obj.influence_dist;
+            escape = zeros(2, 1);
+            if any(nominalBlocked)
+                nominalClearance(~nominalBlocked) = Inf;
+                [~, threat] = min(nominalClearance);
+                escape = -relativePositions(:, threat);
+                if norm(escape) > 0
+                    escape = escape / norm(escape);
+                else
+                    escape = -uLos;
+                end
+            end
+
+            theta = thetaNom;
+            thrustScale = 0.0;
+            if any(safe)
+                costs = obj.vo_w_heading * sum((candidates - nominal).^2, 1) + ...
+                    obj.vo_w_speed * (cruise * (1.0 - scales)).^2;
+                if any(nominalBlocked) && ~isempty(obj.previousVoDirection)
+                    moving = scales > 0;
+                    costs(moving) = costs(moving) + 0.25 * cruise^2 * ...
+                        sum((directions(:, moving) - obj.previousVoDirection).^2, 1);
+                end
+                costs(~safe) = Inf;
+                [~, best] = min(costs);
+                thrustScale = scales(best);
+                if thrustScale > 0
+                    theta = atan2(candidates(2, best), candidates(1, best));
+                elseif ~isempty(obj.previousVoDirection)
+                    theta = atan2(obj.previousVoDirection(2), obj.previousVoDirection(1));
+                end
+            elseif any(escape)
+                % With no safe command, cut drive thrust and pivot away.
+                theta = atan2(escape(2), escape(1));
+            end
+
+            if any(activeMask)
+                thrustScale = thrustScale * max(0.0, cos(theta - pose(3)));
+            end
+            obj.previousVoDirection = [cos(theta); sin(theta)];
+        end
+
         function [centers, radii] = parseObstacleSnapshot(~, snapshot)
             centers = zeros(2, 0);
             radii = zeros(1, 0);
@@ -459,6 +618,27 @@ classdef GuidanceController < handle
     end
 
     methods (Static, Access = private)
+        function [blocked, closestClearance] = ...
+                velocityCollisions(position, velocities, radius, clearance, horizon)
+            % Relative displacement is position - velocities * t.
+            speedSquared = sum(velocities.^2, 1);
+            moving = speedSquared > 0;
+            closing = position.' * velocities;
+            timeClosest = zeros(size(speedSquared));
+            timeClosest(moving) = min(horizon, max(0, closing(moving) ./ speedSquared(moving)));
+            closestClearance = vecnorm(position - velocities .* timeClosest, 2, 1) - radius;
+            if clearance <= 0
+                % From a breach, accept only motion that opens the separation.
+                % At the exact center any nonzero relative velocity opens it.
+                blocked = closing >= 0;
+                if ~any(position)
+                    blocked = ~moving;
+                end
+            else
+                blocked = closestClearance <= 0;
+            end
+        end
+
         function val = validatePositiveScalar(raw, name)
             if ~(isnumeric(raw) && isreal(raw) && isscalar(raw) && isfinite(raw) && raw > 0)
                 error('PIDProject:Guidance:InvalidValue', ...

@@ -317,6 +317,7 @@ classdef ObstacleField2DTest < matlab.unittest.TestCase
             config.terminal.plot = false;
             config = rmfield(config, {'imu', 'ekf', 'beacons'});
             config.sim.t_end = 20.0;
+            config.obstacles.method = 'apf';
             config.path.waypoints = [0.0, 0.0; 10.0, 0.0];
             config.obstacles.enabled = true;
             config.obstacles.list = testCase.makeObstacle( ...
@@ -337,6 +338,7 @@ classdef ObstacleField2DTest < matlab.unittest.TestCase
             config.terminal.plot = false;
             config = rmfield(config, {'imu', 'ekf', 'beacons'});
             config.obstacles.enabled = true;
+            config.obstacles.method = 'apf';
 
             hist = testCase.runObstacleClosedLoop(config);
             nObs = numel(config.obstacles.list);
@@ -383,15 +385,122 @@ classdef ObstacleField2DTest < matlab.unittest.TestCase
                 0.1);
         end
 
-        function testDefaultClosedLoopWithBeaconAidedEKFZeroCollisions(testCase)
+        function testVOConfigurationValidation(testCase)
+            arguments
+                testCase
+            end
+            config = init_robot_params();
+            testCase.verifyEqual(config.obstacles.method, 'vo');
+            for method = ["vo", "apf"]
+                config.obstacles.method = method;
+                guidance = GuidanceController(config.guidance, config.obstacles);
+                testCase.verifyEqual(guidance.method, method);
+            end
+
+            config.obstacles.method = 'unknown';
+            testCase.verifyError(@() GuidanceController(config.guidance, config.obstacles), ...
+                'PIDProject:Guidance:InvalidObstacleMethod');
+
+            config.obstacles.method = 'vo';
+            invalidFields = {'vo_time_horizon', 'vo_num_angles', 'vo_speed_scales', ...
+                'vo_w_heading', 'vo_w_speed', 'vo_dt_fd'};
+            invalidValues = {0, 3.5, [0; 1], -1, Inf, 0};
+            for k = 1:numel(invalidFields)
+                badConfig = config.obstacles;
+                badConfig.(invalidFields{k}) = invalidValues{k};
+                testCase.verifyError(@() GuidanceController(config.guidance, badConfig), ...
+                    'PIDProject:Guidance:InvalidValue', invalidFields{k});
+            end
+        end
+
+        function testVOEstimatesClosingSpeedFromSnapshots(testCase)
+            arguments
+                testCase
+            end
+            config = init_robot_params();
+            config.obstacles.vo_dt_fd = 0.1;
+            guidance = GuidanceController(config.guidance, config.obstacles);
+            path = SplinePath2D([0.0, 0.0; 25.0, 0.0], 0.05, false);
+            state = zeros(6, 1);
+            snapshot = struct('centers', [18.2; 0.0], 'radii', 0.4);
+
+            [~, ~, initial] = guidance.compute(state, path, snapshot);
+            testCase.verifyFalse(initial.activeMask);
+            testCase.verifyEqual(initial.f_rep_total, zeros(2, 1));
+
+            % At -2 m/s this obstacle blocks LOS within the VO horizon,
+            % although the current clearance exceeds the influence distance.
+            snapshot.centers(1) = 18.0;
+            [cmd, ~, closing] = guidance.compute(state, path, snapshot);
+            testCase.verifyTrue(closing.activeMask);
+            testCase.verifyGreaterThan(closing.d_clear, config.obstacles.influence_dist);
+            testCase.verifyEqual(closing.f_rep_total, [-1; 0], 'AbsTol', 1e-12);
+            testCase.verifyEqual(closing.f_tan_total, closing.u_blend - closing.u_los);
+            testCase.verifyTrue(cmd(1) < config.guidance.T_nom || abs(cmd(2)) > 1e-12);
+
+            guidance.reset();
+            [~, ~, resetDiag] = guidance.compute(state, path, snapshot);
+            testCase.verifyFalse(resetDiag.activeMask);
+        end
+
+        function testVOStopsWhenAllCandidatesAreBlocked(testCase)
+            arguments
+                testCase
+            end
+            config = init_robot_params();
+            config.obstacles.vo_num_angles = 1;
+            guidance = GuidanceController(config.guidance, config.obstacles);
+            path = SplinePath2D([0.0, 0.0; 10.0, 0.0], 0.05, false);
+            snapshot = struct('centers', [0.5; 0.0], 'radii', 0.4);
+
+            [cmd, ~, diag] = guidance.compute(zeros(6, 1), path, snapshot);
+            testCase.verifyEqual(cmd(1), 0);
+            testCase.verifyLessThan(diag.d_clear, 0);
+            testCase.verifyEqual(diag.u_blend, [-1; 0], 'AbsTol', 1e-12);
+        end
+
+        function testVOAvoidsHeadOnAndFastCrossingObstacles(testCase)
+            arguments
+                testCase
+            end
+            config = init_robot_params();
+            config.debug = false;
+            config.terminal.plot = false;
+            config.animation.enabled = false;
+            config = rmfield(config, {'imu', 'ekf', 'beacons'});
+            config.path.waypoints = [0.0, 0.0; 16.0, 0.0];
+            config.obstacles.method = 'vo';
+
+            encounters = [
+                testCase.makeObstacle([10.0; 0.0], 0.4, 1.4, [-1.0; 0.0], 4.0, 1.0)
+                testCase.makeObstacle([8.0; 2.5], 0.4, 1.8, [0.0; -1.0], 5.0, 1.0)
+            ];
+            labels = {'head-on obstacle', 'fast-crossing obstacle'};
+            for k = 1:numel(encounters)
+                config.obstacles.list = encounters(k);
+                hist = testCase.runObstacleClosedLoop(config);
+                label = labels{k};
+                testCase.verifyTrue(hist.goalReached(end), label);
+                testCase.verifyFalse(any(hist.collision), label);
+                testCase.verifyGreaterThanOrEqual(min(hist.minClearance), 0.0, label);
+                testCase.verifyEqual(vecnorm(hist.guidanceULos, 2, 1), ...
+                    ones(1, numel(hist.t)), 'AbsTol', 1e-12);
+                testCase.verifyEqual(vecnorm(hist.guidanceUBlend, 2, 1), ...
+                    ones(1, numel(hist.t)), 'AbsTol', 1e-12);
+                testCase.verifyTrue(any(vecnorm(hist.guidanceFTan, 2, 1) > 0.1), label);
+            end
+        end
+
+        function testAPFClosedLoopWithBeaconAidedEKFZeroCollisions(testCase)
             config = init_robot_params();
             config.debug = false;
             config.terminal.plot = false;
             config.animation.enabled = false;
             config.obstacles.enabled = true;
+            config.obstacles.method = 'apf';
 
-            % Full default configuration: noisy IMU, beacon-aided EKF,
-            % localization fixes, all three default obstacles, Figure 15 off.
+            % Noisy IMU, beacon-aided EKF, all three default obstacles,
+            % and Figure 15 disabled.
             hist = testCase.runObstacleClosedLoop(config);
 
             testCase.verifyTrue(hist.goalReached(end));

@@ -68,6 +68,7 @@ function config = init_robot_params()
     % Guidance Parameters (Look-Ahead / Line-of-Sight Path Following)
     config.guidance.L_d = 1.5;                   % Look-ahead distance [m]
     config.guidance.T_nom = config.path.T_nom;   % Nominal cruise thrust [N]
+    config.guidance.v_cruise = config.guidance.T_nom / config.robot.c_u; % Nominal forward speed for VO [m/s]
     config.guidance.r_goal = 0.50;               % Goal tolerance & slowdown radius [m]
     config.guidance.k_kappa = 2.0;               % Curvature thrust slowdown gain [m]
     config.guidance.k_ey = 0.25;                 % Cross-track thrust scaling gain [1/m]
@@ -132,6 +133,13 @@ function config = init_robot_params()
     % Motion law lives strictly inside ObstacleField2D; GuidanceController sees
     % only the instantaneous snapshot of centers and radii (law-agnostic).
     config.obstacles.enabled = true;           % Enable obstacle avoidance
+    config.obstacles.method = 'vo';            % 'vo' velocity obstacles or 'apf' potential fields
+    config.obstacles.vo_time_horizon = 3.5;    % Closest-approach prediction horizon [s]
+    config.obstacles.vo_num_angles = 37;        % Heading samples across [-pi, pi]
+    config.obstacles.vo_speed_scales = [0.0, 0.35, 0.65, 1.0]; % Fractions of cruise speed
+    config.obstacles.vo_w_heading = 1.0;       % Squared nominal velocity deviation weight
+    config.obstacles.vo_w_speed = 0.5;         % Squared speed reduction weight
+    % Optional vo_dt_fd [s] supplies a fallback when compute omits dt.
     config.obstacles.robot_radius = 0.35;      % Robot radius [m]
     config.obstacles.safety_margin = 0.60;     % Additional safety margin [m] (absorbs EKF error + yaw lag)
     config.obstacles.influence_dist = 3.5;     % Repulsion/steering range beyond R_eff [m]
